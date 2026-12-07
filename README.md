@@ -20,6 +20,54 @@ developer or publisher.
 
 ---
 
+## This fork: smoother shaders and pipelines (Morphberry)
+
+Based on **larp v1.2.3** (upstream `eb85fe3`). The goal is no shader or pipeline freezes in play. Every change here is opt-in and off by default, so stock behaviour is unchanged unless you set its switch. Four are open pull requests upstream; the drop grace replaces a parked one.
+
+### What changed
+
+| Change | What it fixes | Switch | Upstream PR |
+|---|---|---|---|
+| **One-time compile per driver (NVIDIA)** | NVIDIA ignores a cached pipeline blob unless its own shader cache already holds that pipeline. After a new driver or a cleared cache, every first draw does a full compile (0.3–3 s). With `auto`, the first start after a driver change on a discrete NVIDIA card makes every listed pipeline once to fill the driver's cache, then writes `driver-cache.txt` so later starts skip it. | `LARP_PSO_PRECOMPILE=auto` (`1` = every start) | #966 |
+| **World-load keep** | Pipelines the title creates while loading the world are kept, instead of being let go and then compiled again at their first draw (the freeze when entering the world). | `LARP_KEEP_WORLD_LOAD=1` | #967 |
+| **Bounded title-job wait** | A pipeline the title creates on its own job threads is put at the front of the queue, and the job waits a short time for it. The wait moves off the draw, and it is capped so an empty cache can't stall the title past its 20 s watchdog. | `LARP_PSO_TITLE_JOBS=1`; cap `LARP_PSO_TITLE_JOB_WAIT_MS` (default 100) | #969 |
+| **Quad-mask variants early** | The title's dithered fade-in needs a second variant of many pipelines. These are prepared with the pipeline instead of at the first fade-in draw. | `LARP_QUAD_PREWARM=1` | #970 |
+| **Drop grace (guarded)** | With upstream's `LARP_PIPELINE_WAIT_MS`, a draw whose pipeline isn't ready is skipped once, and every later draw then waits for it in full. That wait is the 1 s+ freeze. With grace, a pipeline that **writes color** and is **asked for on every frame** can be skipped again for up to the grace period. Depth-only pipelines (shadow maps, depth pre-pass) and one-time or occasional draws still wait in full after their first skip, as stock does. | `LARP_PIPELINE_DROP_GRACE_MS=1500` (needs `LARP_PIPELINE_WAIT_MS`) | replacement for #942 in preparation |
+
+### Which cards
+
+- **Any D3D12 card:** world-load keep, title-job wait, quad variants and drop grace are plain D3D12 code.
+- **NVIDIA only with `auto`:** the one-time compile per driver. Other cards can force it with `LARP_PSO_PRECOMPILE=1`.
+- **Untested on AMD and Intel.** AMD testers welcome.
+
+### Test PC and settings
+
+- **Hardware:** RTX 5090, Ryzen 7 9800X3D, 32 GB RAM, Windows 11
+- **Render:** 3840x2160 output, DLSS at 0.667 (2560x1440 render, preset M), frame cap off
+- **Switches:** `LARP_PIPELINE_WAIT_MS=8 LARP_PIPELINE_DROP_GRACE_MS=1500 LARP_PSO_PRECOMPILE=auto LARP_KEEP_WORLD_LOAD=1 LARP_PSO_TITLE_JOBS=1 LARP_QUAD_PREWARM=1`
+
+### Results (free roam)
+
+Measured on v1.2.1/v1.2.2 builds with the same changes, `LARP_PIPELINE_WAIT_MS=8` in every run. This rebase has not had its own play run yet. "Cold" means a new pipeline cache and a cleared NVIDIA shader cache.
+
+| Run | Drop grace | Draws that waited ≥250 ms for a pipeline in play | Visual defects |
+|---|---|---|---|
+| Warm | off (upstream) | 1 (a **1,124 ms** freeze: dropped once, then waited for in full) | none |
+| Warm | 1500, unguarded | 0 | none |
+| Cold | 1500, unguarded | 0 (draws skipped only in the first ~10 s after the world appeared) | none |
+| Warm | 1500, guarded (this fork) | 0 | none |
+| Cold | 1500, every-frame guard only | 4 (261–348 ms, all within 2 s of the world appearing), then none | none |
+
+No black frames, device losses or crashes in any run.
+
+### Known open issues
+
+- **One 1.5–2.7 s hitch when the world first appears**, in every run, with or without these changes. It is not a pipeline wait.
+- **A brand-new install** (empty shader and driver caches) still holds at the start for a long time while pipelines compile (about 14 minutes on this PC).
+- **Memory** is high for 16 GB PCs.
+
+---
+
 ## Documentation Hub
 
 | Guide | What It Covers |

@@ -378,3 +378,24 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn driver_cache_marker_names_only_the_same_tag() {
+    let tag = "a1:000000000000000a";
+    assert!(!marker_names(None, tag));
+    assert!(marker_names(Some(tag), tag));
+    assert!(marker_names(Some(&format!("  {tag}\r\n")), tag));
+    assert!(!marker_names(Some("a1:000000000000000b\n"), tag));
+    assert!(!marker_names(Some(""), tag));
+}
+
+#[test]
+fn precompile_is_opt_in() {
+    assert_eq!(precompile_mode(None), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some("")), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some("0")), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some("junk")), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some(" auto ")), PrecompileMode::Auto);
+    assert_eq!(precompile_mode(Some("AUTO")), PrecompileMode::Auto);
+    assert_eq!(precompile_mode(Some("1")), PrecompileMode::Every);
+}
