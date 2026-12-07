@@ -949,11 +949,14 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
+    // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`),
+    // then DLSS 5 neural rendering's (`LARP_DLSS_NR_PATH`, `crate::dlssnr`).
     let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
+    let nr_folder = crate::dlssnr::folder();
+    let folders = crate::dlssnr::search_folders(model.clone(), nr_folder.clone());
+    // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        folders.iter().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
@@ -1028,8 +1031,9 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}{}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
+        nr_folder.map_or(String::new(), |f| format!(", DLSS 5 NR folder {f} (LARP_DLSS_NR_PATH)")),
         preset_name(preset),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
@@ -1746,6 +1750,28 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
+            // DLSS 5 neural rendering on DLSS's picture, where it is on
+            // (`crate::dlssnr`): written back into the title's output.
+            crate::dlssnr::record(
+                list,
+                state,
+                ngx,
+                &crate::dlssnr::Inputs {
+                    out,
+                    depth,
+                    vectors,
+                    render,
+                    output: upscale,
+                    vectors_scale: scale,
+                    jitter,
+                    reset,
+                    dispatch,
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    hdr: ctx.flags & FFX_HDR != 0,
+                    pre_exposure,
+                },
+            );
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.

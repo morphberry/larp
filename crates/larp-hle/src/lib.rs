@@ -45,6 +45,8 @@ pub use larp_gpu::bvh;
 pub use larp_gpu::cardmem;
 pub use larp_gpu::cardzones;
 pub use larp_gpu::dlss;
+#[cfg(windows)]
+pub use larp_gpu::dlssnr;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
 pub use larp_gpu::ffx;

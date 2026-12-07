@@ -39,6 +39,11 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// DLSS 5 neural rendering on DLSS's picture (`larp_gpu::dlssnr`): 0
+    /// off, 1 on.
+    DlssNr,
+    /// Its strength (`DLSSNR.Intensity`): 0 to 1.
+    DlssNrStrength,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -76,6 +81,8 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::DlssNr => Some("off"),
+            Target::DlssNrStrength => Some("1"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -98,6 +105,8 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::DlssNr
+            | Target::DlssNrStrength
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -322,6 +331,38 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "dlss_nr",
+        page: Page::Picture,
+        label: "DLSS 5 neural rendering",
+        about: "NVIDIA DLSS 5 neural rendering (nvngx_dlssnr.dll in LARP_DLSS_PATH or LARP_DLSS_NR_PATH) on DLSS's upscaled picture, before sharpening and frame generation. DLSS upscaling only; needs a driver and card that have it. Experimental.",
+        target: Target::DlssNr,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_DLSS_NR"),
+    },
+    Setting {
+        key: "dlss_nr_strength",
+        page: Page::Picture,
+        label: "DLSS 5 strength",
+        about: "How strongly DLSS 5 neural rendering changes the picture (its intensity, 0 to 1).",
+        target: Target::DlssNrStrength,
+        choices: &[
+            c("0", 0.0),
+            c("0.1", 0.1),
+            c("0.2", 0.2),
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+            c("0.6", 0.6),
+            c("0.7", 0.7),
+            c("0.8", 0.8),
+            c("0.9", 0.9),
+            c("1", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_NR_STRENGTH"),
     },
     Setting {
         key: "hud_placement",

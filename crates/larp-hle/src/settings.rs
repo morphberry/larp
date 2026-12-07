@@ -264,6 +264,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::DlssNrStrength => unit_value(&text),
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -294,11 +295,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => Some(0.0),
-            "1" | "on" | "true" | "yes" => Some(1.0),
-            _ => None,
-        },
+        Target::NvapiCvv | Target::DlssNr => switch_value(&text),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -319,6 +316,68 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// A switch's value from a variable: 1 for `1`, `on`, `true`, `yes`; 0 for
+/// `0`, `off`, `false`, `no`; none for anything else.
+fn switch_value(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" => Some(1.0),
+        _ => None,
+    }
+}
+
+/// A strength from a variable: a number from 0 to 1, or `off` for 0.
+fn unit_value(text: &str) -> Option<f64> {
+    match text.trim() {
+        t if t.eq_ignore_ascii_case("off") => Some(0.0),
+        t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
+    }
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::{switch_value, unit_value};
+
+    #[test]
+    fn a_switch_variable_takes_its_words_and_numbers() {
+        for on in ["1", "on", " ON ", "true", "yes"] {
+            assert_eq!(switch_value(on), Some(1.0), "{on:?}");
+        }
+        for off in ["0", "off", "False", " no "] {
+            assert_eq!(switch_value(off), Some(0.0), "{off:?}");
+        }
+        for bad in ["", "2", "enable"] {
+            assert_eq!(switch_value(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_strength_variable_is_0_to_1_or_off() {
+        assert_eq!(unit_value("0.35"), Some(0.35));
+        assert_eq!(unit_value(" 1 "), Some(1.0));
+        assert_eq!(unit_value("OFF"), Some(0.0));
+        assert_eq!(unit_value("1.5"), None);
+        assert_eq!(unit_value("-0.1"), None);
+        assert_eq!(unit_value("strong"), None);
+    }
+
+    #[test]
+    fn the_dlss_nr_options_are_off_and_full_strength_by_default() {
+        use larp_game::settings::{SETTINGS, Target, When};
+        let nr = SETTINGS.iter().find(|s| s.key == "dlss_nr").expect("dlss_nr");
+        assert_eq!(nr.target, Target::DlssNr);
+        assert_eq!(nr.env, Some("LARP_DLSS_NR"));
+        assert_eq!(nr.when, When::Now);
+        assert_eq!(nr.target.layer_default(), Some("off"));
+        let strength = SETTINGS.iter().find(|s| s.key == "dlss_nr_strength").expect("dlss_nr_strength");
+        assert_eq!(strength.target, Target::DlssNrStrength);
+        assert_eq!(strength.env, Some("LARP_DLSS_NR_STRENGTH"));
+        assert_eq!(strength.target.layer_default(), Some("1"));
+        assert!(strength.choices.iter().all(|c| (0.0..=1.0).contains(&c.value)));
+        assert!(!nr.target.in_block() && !strength.target.in_block());
+    }
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -335,6 +394,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::DlssNr => larp_gpu::dlssnr::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::DlssNrStrength => larp_gpu::dlssnr::ask_strength(value.unwrap_or(1.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
@@ -390,6 +451,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::DlssNr | Target::DlssNrStrength => larp_gpu::dlssnr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
@@ -808,6 +870,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::DlssNr
+            | Target::DlssNrStrength
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -854,6 +918,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::DlssNr
+            | Target::DlssNrStrength
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

@@ -281,7 +281,14 @@ fn load_and_init() -> Result<(), String> {
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
     let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
-    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let mut search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    // DLSS 5 neural rendering's folder (`crate::dlssnr`, `LARP_DLSS_NR_PATH`),
+    // where it is another: Streamline hands these folders on to NGX.
+    if let Some(nr) = crate::dlssnr::folder().map(PathBuf::from).filter(|d| d.is_dir())
+        && !search_dirs.iter().any(|d| same_path(d, &nr))
+    {
+        search_dirs.push(nr);
+    }
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LARP_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);

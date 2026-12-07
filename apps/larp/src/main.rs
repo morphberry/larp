@@ -183,6 +183,14 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// The in-process entry point used by the ReShade add-on. The host
+/// continues to own all GPU resources and NGX calls.
+#[cfg(all(windows, target_env = "msvc"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn LarpDlssNrControlV1(operation: u32) -> u32 {
+    larp_hle::dlssnr::addon_control(operation)
+}
+
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
