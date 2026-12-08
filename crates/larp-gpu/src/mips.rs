@@ -229,6 +229,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+#[cfg(test)]
 use std::sync::mpsc;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2062,6 +2063,9 @@ struct Loading {
     /// lock) before it reads. None when the detile ran on the placing
     /// thread ([`FALLBACK`], or the older synchronous way).
     landing: Option<Arc<Land>>,
+    /// Its job was moved to the front of the detile queue once
+    /// ([`promote`]).
+    promoted: bool,
 }
 
 /// A deferred detile's landing: its thread sets the flag once its job is
@@ -2154,7 +2158,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // budget first, so one over-busy stretch falls back whole, and the
     // reserve is given back at every end of the job — its thread's, the
     // send's failure, and the refusals below.
-    let detile_possible = hosted.is_some() && !bytes.is_empty();
+    let detile_possible = hosted.is_some() && !bytes.is_empty() && defers_loaded(bytes.len());
     let cap = staged_cap();
     let staged = detile_possible.then(|| STAGED.fetch_add(bytes.len(), Relaxed)).unwrap_or(0);
     let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
@@ -2193,6 +2197,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             unsent: None,
             sent: false,
             landing: land.clone(),
+            promoted: false,
         })),
     };
     // The detile's job, made where the detile would have run: the thread
@@ -2373,6 +2378,19 @@ fn staged_cap_for(phys: Option<u64>, commit: Option<u64>) -> usize {
         .min(STAGED_BUDGET_MAX)
 }
 
+/// Loaded textures at or below this size keep the immediate detile at hand-out
+/// (upload and `Shows` queued under one lock, complete at once), as before
+/// the deferred detile. Character decals, makeup layers, palettes and masks
+/// are small and swizzle in microseconds; deferring them left their slots on
+/// the stand-in for several submissions (washed-out characters). Only big
+/// world textures, which cost the 15-100 ms bursts, are worth the thread.
+const DEFER_MIN: usize = 256 * 1024;
+
+/// Whether a loaded texture of `len` bytes goes to the detile thread.
+fn defers_loaded(len: usize) -> bool {
+    len > DEFER_MIN
+}
+
 /// Whether `add` staged bytes fit (`staged`: the total staged now, `cap`:
 /// [`staged_cap`] at the caller). A pure read: the taking back of an
 /// over-budget reserve is the caller's.
@@ -2406,12 +2424,20 @@ struct Job {
 /// failed after all, or none at all; no job of a living thread is ever
 /// stranded, and with it no landing is never told.)
 fn send_detile(job: Job) -> Result<(), Job> {
-    static THREAD: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = mpsc::channel::<Job>();
+    static THREAD: OnceLock<bool> = OnceLock::new();
+    let started = *THREAD.get_or_init(|| {
         let work = move || {
             crate::host::frame_thread();
-            for job in receive {
+            loop {
+                let job = {
+                    let mut queue = DETILES.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = queue.pop_front() {
+                            break job;
+                        }
+                        queue = DETILES.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
                 // One job's panic must not take the thread down: the jobs
                 // behind it would strand their landings, and their staged
                 // bytes would never come back to the budget. Whatever
@@ -2429,20 +2455,66 @@ fn send_detile(job: Job) -> Result<(), Job> {
             }
         };
         match std::thread::Builder::new().name("larp-detile".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
+            Ok(_) => true,
             Err(e) => {
                 tracing::warn!("mips: no detile thread, loaded textures detile on the placing thread: {e}");
-                None
+                false
             }
         }
     });
-    match thread {
-        Some(send) => send_or_take(send, job),
-        None => Err(job),
+    if !started {
+        return Err(job);
+    }
+    DETILES.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+    DETILES.ready.notify_one();
+    Ok(())
+}
+
+/// The detile thread's queue: first in, first out, but for a job moved to
+/// the front ([`promote`]). The lock is never held while a job runs or
+/// while the handles' lock is taken the other way round: [`promote`] takes
+/// the handles' lock first, then this one.
+struct Detiles {
+    jobs: Mutex<std::collections::VecDeque<Job>>,
+    ready: std::sync::Condvar,
+}
+
+static DETILES: Detiles = Detiles { jobs: Mutex::new(std::collections::VecDeque::new()), ready: std::sync::Condvar::new() };
+
+/// Moves the first item `is` accepts to the front. Whether one moved.
+fn to_front<T>(queue: &mut std::collections::VecDeque<T>, is: impl Fn(&T) -> bool) -> bool {
+    match queue.iter().position(is) {
+        Some(0) => true,
+        Some(i) => queue.remove(i).map(|item| queue.push_front(item)).is_some(),
+        None => false,
+    }
+}
+
+/// Whether a loaded record's detile is to be moved up now: it has not
+/// landed, and has not been moved before. Marks it moved.
+fn take_promotion(landing: bool, promoted: &mut bool) -> bool {
+    if !landing || *promoted {
+        return false;
+    }
+    *promoted = true;
+    true
+}
+
+/// The loaded texture at `handle` is waiting to be shown for the first time
+/// (`crate::texevents::hold`): its detile, if still queued, goes to the
+/// front of the queue, once per texture. Waits for nothing.
+pub(crate) fn promote(handle: u64) {
+    let move_up = with_mips(|m| match record(m, handle) {
+        Ok(r) => r.loaded.as_mut().is_some_and(|l| take_promotion(l.landing.is_some(), &mut l.promoted)),
+        Err(_) => false,
+    });
+    if move_up {
+        to_front(&mut DETILES.jobs.lock().unwrap_or_else(|e| e.into_inner()), |job| job.handle == handle);
     }
 }
 
 /// Sends `value`, or gives it back (`Err`) where the receiver is gone.
+#[cfg(test)]
 fn send_or_take<T>(send: &Mutex<mpsc::Sender<T>>, value: T) -> Result<(), T> {
     let send = send.lock().unwrap_or_else(|e| e.into_inner());
     send.send(value).map_err(|e| e.0)
@@ -2584,8 +2656,8 @@ fn loaded_ops(handle: u64, upload: Option<Op>, base: *const u8, hosted: &Arc<Hos
 #[cfg(test)]
 mod loaded_detile_tests {
     use super::{
-        detile_failed, publish_detiled, send_or_take, staged_cap, staged_cap_for, staged_fits, Land, STAGED,
-        STAGED_BUDGET_MAX,
+        defers_loaded, detile_failed, publish_detiled, send_or_take, staged_cap, staged_cap_for, staged_fits, take_promotion,
+        to_front, Land, DEFER_MIN, STAGED, STAGED_BUDGET_MAX,
     };
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
@@ -2594,6 +2666,15 @@ mod loaded_detile_tests {
     /// The budget admits a reserve up to the whole budget, refuses one
     /// byte more, and the caller's taking back leaves no trace: a refused
     /// detile must not push every later one onto the placing thread.
+    /// Small loaded textures take the immediate path; only those above
+    /// `DEFER_MIN` go to the detile thread.
+    #[test]
+    fn only_big_loaded_textures_are_deferred() {
+        assert!(!defers_loaded(1));
+        assert!(!defers_loaded(DEFER_MIN));
+        assert!(defers_loaded(DEFER_MIN + 1));
+    }
+
     #[test]
     fn the_snapshot_budget_refuses_only_what_does_not_fit() {
         let cap = STAGED_BUDGET_MAX;
@@ -2669,6 +2750,24 @@ mod loaded_detile_tests {
         assert_eq!(send_or_take(&send, 9), Err(9));
     }
 
+    /// A job moves to the front once per texture, only while its detile has
+    /// not landed, and the others keep their order.
+    #[test]
+    fn promote_moves_a_pending_job_to_the_front_once() {
+        let mut queue: std::collections::VecDeque<u32> = (1..=5).collect();
+        let mut promoted = false;
+        assert!(take_promotion(true, &mut promoted));
+        assert!(to_front(&mut queue, |j| *j == 4));
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![4, 1, 2, 3, 5]);
+        // Asked again (every bind): not moved a second time.
+        assert!(!take_promotion(true, &mut promoted));
+        // Landed already, or running (not queued): nothing to move.
+        assert!(!take_promotion(false, &mut false));
+        assert!(!to_front(&mut queue, |j| *j == 9));
+        assert!(to_front(&mut queue, |j| *j == 4));
+        assert_eq!(queue.iter().copied().collect::<Vec<_>>(), vec![4, 1, 2, 3, 5]);
+    }
+
     /// The next synthetic handle: a map's key is the address, and tests
     /// must not collide on it.
     static NEXT: AtomicU64 = AtomicU64::new(0xE000_0000);
@@ -2708,6 +2807,7 @@ mod loaded_detile_tests {
                 unsent: None,
                 sent: false,
                 landing,
+                promoted: false,
             })),
         };
         let handle = super::with_mips(|m| super::insert(m, record));

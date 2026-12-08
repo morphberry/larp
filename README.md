@@ -4,6 +4,182 @@
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
+## This fork (Morphberry)
+
+This is Morphberry's fork of LarpCity. It is based on upstream **v1.2.6-rc.1** (`6e1c82a`). On top of that it carries our own fixes for stutter, memory churn and textures, plus several upstream PRs that are still open. Everything below this section is upstream's README, unchanged. Setup, controls and troubleshooting work as described there.
+
+Every fix below says what it changes compared with upstream, why we made it, and how to turn it on or off. The numbers come from our own hand-driven test runs on an RTX 5090 at 4K. Where a fix hasn't been measured on its own yet, it says so.
+
+**Current result:** in a 7-minute play session on this build (before the texture fixes below were added), we measured:
+- an average of 34 rendered fps, shown as 68 fps with frame generation 2x;
+- 1% low 19.5 fps and 0.1% low 14.4 fps;
+- 7.6 hitches per minute of 50–100 ms and 0.3 per minute over 100 ms;
+- a worst frame of 103 ms.
+
+### Our fixes
+
+#### 1. Pipeline drop grace
+- **Problem:** with a per-frame wait budget, a draw whose pipeline isn't ready is skipped once. The next time it's asked for, it waits in full, which can freeze a frame for hundreds of ms.
+- **How it works:** a colour-writing pipeline that is asked for every frame may be skipped again for a short window after its first skip, instead of waiting in full. One-off draws are still skipped only once.
+- **Why:** in A/B runs on an earlier build (same exe, hand-driven), pipeline freezes in play went from 4 to 0, and hitches over 100 ms went from 5.0 to 1.9 per minute.
+- **Flag:** `LARP_PIPELINE_DROP_GRACE_MS=<ms>`. Default `0` (off, a single skip as upstream). We play with `1500`. Opt-in.
+- **Needs:** `LARP_PIPELINE_WAIT_MS` (upstream, default `0` = off). We play with `8`. Without a wait budget there is nothing to skip. The grace continues our closed PR #942.
+
+#### 2. Driver precompile (our open upstream PR #966)
+- **Problem:** on NVIDIA, a pipeline made from its cached blob is rebuilt from scratch (0.3–3 s for large ones) when the driver's own shader cache doesn't have it, for example after a driver update or a cleared cache. In one run, a single such pipeline took 991 ms at its first draw.
+- **How it works:** at the start-up hold (the shader counter at the menu), every listed pipeline is made once. This fills the driver's cache, so play doesn't pay for it.
+- **Why:** A/B starting from an empty NVIDIA cache:
+  - pipeline waits in play went from 1 to 0;
+  - hitches of 50–100 ms went from 21.0 to 16.0 per minute;
+  - the worst frame went from 329 to 225 ms;
+  - hitches over 100 ms didn't change (0.5 vs 0.6 per minute);
+  - the cost was a menu hold about 25 s longer.
+- **Flag:** `LARP_PSO_PRECOMPILE`:
+  - `1`: every start;
+  - `auto`: once per adapter and driver, on a discrete NVIDIA card;
+  - unset or anything else: off.
+
+  Default off. We play with `1`. Opt-in.
+
+#### 3. Pipeline priming
+- **Problem:** NVIDIA's driver does a pipeline's one-time work the first time the pipeline is bound, which can land inside a frame.
+- **How it works:** each new pipeline is bound once on a throwaway command list right after it's made, on the thread that made it. That list never reaches the GPU.
+- **Why:** in a bench on the card, a pipeline's first bind cost 35–55 µs for a small one (far more for the game's) and 0.1–0.2 µs once primed. **Not yet measured in play on its own.**
+- **Flag:** `LARP_PSO_PRIME`. Default on; `0` turns it off. We play with the default (on).
+
+#### 4. Keep world-load pipelines (our PR #967, now in upstream)
+- **Problem:** pipelines the game creates while a world loads were made and thrown away, then made again at their first draws in the world. In one run, the world's first second made 139 pipelines at their draws, with a 1.6 s frame at world entry.
+- **How it works:** pipelines created during the world load are kept once made.
+- **Flag:** `LARP_KEEP_WORLD_LOAD=1`. Default `0` (off). We play with `1`. Opt-in.
+
+#### 5. Quad-mask variant prewarm (our PR #970, now in upstream)
+- **Problem:** the dithered fade-in variant of a pipeline that no earlier run had drawn was compiled at its first fade-in, taking 0.3–1.8 s each. In one run these were 83 of 93 in-play compiles.
+- **How it works:** the fade-in variant is queued for every pipeline that can take it, at start-up. The cost is a longer first hold.
+- **Flag:** `LARP_QUAD_PREWARM=1`. Default `0` (off). We play with `1`. Opt-in.
+
+#### 6. Reused read buffers (memory churn)
+- **Problem:** every streamed read had its own freshly allocated buffer, freed afterwards. In the first 30 s in a new area that came to 1 GB of texture-read buffers (1,127 allocator commits) and 1.5 GB of DirectStorage buffers (924 commits), each one committed, zeroed and decommitted again.
+- **How it works:** read buffers are kept for the next reads instead: up to 64 MiB for texture reads, and one buffer of up to 4 MiB per use per DirectStorage worker. Larger ones are freed as before.
+- **Why:** less allocator work while an area streams in. **The effect on frame times is not yet measured on its own.**
+- **Flag:** none. Always on.
+
+#### 7. ReadFile read beside
+- **Problem:** a synchronous `ReadFile` read straight into game memory and held that memory for the whole disk read. Any change to the game's memory mapping that touched the buffer waited for the drive, with the mapping table held. Every thread's mapping calls, including the frame's, waited while the world streamed in.
+- **How it works:** synchronous reads go into a buffer of the reading thread first and are then copied in. Game memory is never held during the disk read. The game sees exactly what the kernel would return.
+- **Why:** **not yet measured on its own.** The `larp_gpu::remaps` log line (below) reports the ms per frame that mapping changes spend waiting for reads.
+- **Flag:** none. Always on.
+- **Log:** `larp_gpu::remaps` at info level is a periodic line with mapping changes per frame and the ms spent waiting for reads. `LARP_LOG=info,larp_gpu::remaps=off` hides it.
+
+#### 8. Texture and screen fixes
+- **Problem:** characters sometimes washed out, with shirts going grey and faces turning white for a moment while their texture layers loaded. TV and phone screens turned grey or white.
+- **How it works:**
+  - A texture slot still waiting for its texture samples #1818's stand-in. Here it has **alpha 0**, and it is read through an **sRGB view** when the game's view is sRGB. A missing decal, makeup or tint layer then adds nothing instead of lightening the surface.
+  - Loaded textures of **256 KiB or less** (`DEFER_MIN`, a constant) are detiled immediately instead of through #3045's deferred detile thread. Only large world textures go to that thread.
+  - A slot written before its texture's entry exists is made again once, when the entry arrives.
+  - A slot that has already shown real content keeps its last texture instead of falling back to the stand-in. A texture waiting for its first display moves to the front of the detile queue.
+- **Why:** seen in play. **Not yet measured.** The screens are not fully fixed; see Known issues.
+- **Flag:** none. Always on.
+
+#### 9. DLSS 5 Neural Rendering (our PR #3157), panel fix and mix slider
+- **Problem fixed in the `F10 -> DLSS 5` panel:** it showed outdated defaults (local tone 0.5, style standard, direct resolve) while NR actually ran with local tone 0.0, natural style and a 0.6 mix. The mix amount also couldn't be set from the panel. The panel now shows what NR runs with and has a **DLSS 5 mix amount** option (0.0–1.0, default 0.6).
+- **Flags:**
+  - `LARP_DLSS_NR`: `1`/`on`/`true`/`yes` or `0`/`off`/`false`/`no`. Default off. We play with `1`.
+  - `LARP_DLSS_NR_PATH=<file or folder>`: where to find a `nvngx_dlssnr.dll` you supply. It is never downloaded, and it is SHA-256 checked before it loads.
+
+  These are the only two NR environment variables; all tuning is in `F10 -> DLSS 5` or `dlss5.ini`.
+- **`dlss5.ini` defaults** (beside `settings.ini`, reloaded on save):
+  - `preset = B`
+  - `style = natural`
+  - `intensity = 1.0`
+  - `local_tone = 0.0`
+  - `local_structure = 0.8`
+  - `auto_mask = on`
+  - `skin_structure = 0.5`
+  - `mask_blend = min`
+  - `passes = 1`
+  - `color_format = fp16`
+  - `blend_mode = mix` (or `direct`, `ratio`)
+  - `mix_amount = 0.6`
+  - `backend = auto`
+  - `allow_unverified = off`
+
+  `F11` turns NR on and off; `Ctrl+F11` shows a split-screen comparison. Full details are in [docs/dlss5.md](docs/dlss5.md).
+- **Why:** not a speed fix; it changes the look. We play with it on and tune the look in F10.
+
+#### 10. Vignette and film grain switches (F10 -> Picture)
+- **Problem:** some players want the darker screen edges and the film grain gone. Both are changed per shader by hash, so other shaders keep their cached translations.
+- **Vignette:** `LARP_VIGNETTE` = `0`/`off`/`false`/`no` or `1`/`on`/`true`/`yes`. **Default off** in this fork (edges left out). Takes effect at the next start.
+- **Film grain:** `LARP_FILM_GRAIN` = `0`/`off`, `1`/`cutscenes`/`cutscenes only`, or `2`/`on`. **Default cutscenes only** (grain in cutscenes, none in play). Changes immediately.
+- We play with the defaults.
+
+#### 11. Weather fix (by sov87)
+- **Problem:** weather that a mission or script forced could stay stuck, and a save's season could lag behind the story.
+- **How it works:** forced weather is released and the game's own schedule continues, while a freeze set by a mod is kept. A save's season is moved forward to match the story, and never back.
+- **Flags:**
+  - `LARP_WEATHER_FIX`: default on; `0`/`off`/`false`/`no` turns it off.
+  - `LARP_WEATHER_SEASON_SYNC`: default on; the same values turn it off.
+
+  Both are also in `F10` and apply at the next start. Game build 1.0.2.1 only. We play with the defaults.
+- **Credit:** sov87, [larp-weather-fix](https://github.com/sov87/larp-weather-fix) (GPL-3.0-or-later), as carried by SASKOMANDO/SAS-CNF-LARP-LAUNCHER 1.3 (`870c07e`).
+
+#### HDR (upstream, as we use it)
+- `LARP_HDR=1` turns HDR10 on. Windows must be in HDR mode, otherwise it falls back to SDR.
+- `LARP_HDR_PAPER_WHITE`: the brightness of the menus and HUD in nits. Default `150`, range `80`–`500`.
+- `LARP_HDR_MAX_NITS`: overrides the display's peak brightness (`200`–`10000`). By default it is read from the display.
+- **Tip:** for a brighter picture, raise **F10 -> Picture -> Exposure (EV)** (or set `LARP_EXPOSURE`). It multiplies the image, so it brightens without lifting the blacks.
+
+### Upstream PRs carried here (open upstream, credit to their authors)
+| PR | Author | What it fixes |
+|---|---|---|
+| #2811 | cafeoh, PoPoGH | Black and flickering objects on NVIDIA (stale user data in mesh-shader pipelines) |
+| #3251 | aptenstudio | SSR reflections resolving in 4x4 squares |
+| #2586 | aptenstudio | Stair-stepped tiled shadow edges on 32-lane NVIDIA |
+| #1818 | setsumi-vrc | Neutral grey instead of zeros for waiting 2D texture slots (stand-in changed here, see fix 8) |
+| #1998 | egemego | Cached texture layouts validated against the current resource |
+| #2640 | larping-clanker | Descriptor slots of ended views swept |
+| #2694 | larping-clanker | Mip-drop and mip-upgrade host textures made off the submit thread |
+| #3045 | teki-glitch | Loaded-texture detile moved off the game's placing thread (small textures excepted, see fix 8) |
+| #2253 | Kisanae | Copy-queue uploads started ahead of `texture_send` |
+| #1403 | ZerefDragnee1l | Idle staging arenas capped |
+
+### Exact play configuration
+These are the settings we play with (RTX 5090, 4K output). Replace the `<...>` placeholders with your own folders.
+
+```powershell
+$env:LARP_DATA_DIR = '<your save folder>'
+$env:LARP_CACHE_DIR = '<your cache folder>'
+$env:LARP_DISPLAY_MODE = 'borderless'
+$env:LARP_RESOLUTION = '3840x2160'; $env:LARP_UPSCALER = 'dlss'; $env:LARP_UPSCALER_SCALE = '0.667'; $env:LARP_FRAME_RATE = '1000'
+$env:LARP_FRAME_GENERATION = '2x'; $env:LARP_FRAME_GENERATOR = 'dlss'; $env:LARP_FG_BACKEND = 'streamline'; $env:LARP_REFLEX = 'on'
+$env:LARP_DLSS_PATH = '<path to streamline folder>'
+$env:LARP_SHADER_REPLACE = '<path to shader-replace folder>'
+$env:LARP_HDR = '1'
+$env:LARP_DLSS_NR = '1'; $env:LARP_DLSS_NR_PATH = '<path to ngx folder>'   # NR look is set in F10 (saved), not here
+$env:LARP_PIPELINE_WAIT_MS = '8'; $env:LARP_PIPELINE_DROP_GRACE_MS = '1500'; $env:LARP_PSO_PRECOMPILE = '1'
+$env:LARP_KEEP_WORLD_LOAD = '1'; $env:LARP_QUAD_PREWARM = '1'
+$env:LARP_NO_MODS = '1'; $env:LARP_LOG = 'info'
+```
+
+- **Optional:** `LARP_DLSS_NR*` (only with a DLSS 5 NR DLL), `LARP_HDR` (only on an HDR display), `LARP_SHADER_REPLACE` (only for the PR #521 shaders below), and `LARP_RESOLUTION` / `LARP_UPSCALER_SCALE` (`0.667` is DLSS Quality at 4K; pick your own).
+- `LARP_PSO_PRIME` isn't set: priming is on by default.
+
+**One-time steps:**
+1. NVIDIA: set the shader heap once with `larp.exe nv-profile --mb 2048` from an admin PowerShell (see the Quick Start below).
+2. Keep **one fixed exe name** (for example always `larp.exe`) when you swap in a new build. The NVIDIA driver's shader cache and the `nv-profile` setting are tied to the exe name, so a new name starts both from scratch.
+3. **Don't clear** the NVIDIA DXCache (`%LOCALAPPDATA%\NVIDIA\DXCache`) between runs. It is what makes later starts fast.
+4. The first launch of a new exe compiles its shaders at the menu, which takes longer. Wait for the counter to reach 100%. With `LARP_PSO_PRECOMPILE=1`, every start also makes every listed pipeline once at that hold.
+
+### Known issues
+- TV and phone screens can intermittently stay grey, sometimes for a whole video segment. Under investigation.
+- Entering the world can still freeze for about a second while Windows pages memory back in.
+
+### Shader fixes from PR #521 (not in this fork)
+Our test builds also load the replacement shaders from **PR #521 by ZerefDragnee1l**, which fix water and shadows. Those shaders are not in upstream main, not in this fork, and not our work. To use them:
+1. Build that PR's `shaders/replace` folder.
+2. Put the compiled `shader-replace` folder beside `larp.exe`, or point `LARP_SHADER_REPLACE` at it.
+
+---
+
 **LarpCity** is a modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies. LarpCity is its own project: it is not CNF's original `larp` ("CNF-Larp", the base it started from, see [Credits](#credits-contributors--license)) and not one of the other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...). A current LarpCity build shows `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`) and writes a `LarpCity ... larp build vX.Y.Z` line to its log at start. The program and its files keep their names: `larp.exe`, the `Larp\` folder, `settings.ini` and every `LARP_*` variable.

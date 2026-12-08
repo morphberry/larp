@@ -269,6 +269,13 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// made from (`crate::rt`: a structure view whose top level was built
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
+/// The key of the record at `handle` (the generation and index words, as a
+/// slot's `made` key), 0 when it is no view.
+pub(crate) fn record_key_at(handle: u64) -> u64 {
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+}
+
 pub(crate) fn remake(handle: u64, by: host::By) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;

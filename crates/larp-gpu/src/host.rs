@@ -8554,6 +8554,12 @@ impl Host {
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        // Slots made before their texture's entry existed, whose entry has
+        // arrived: made again through the hold (the stand-in stays until
+        // the copy runs before every reader).
+        for handle in crate::texevents::early_ready(crate::descriptor::record_key_at) {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -18228,7 +18234,7 @@ pub(crate) fn make_neutral_texture(
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Format: DXGI_FORMAT_R8G8B8A8_TYPELESS, // typed UNORM and sRGB views both work (see `neutral_for`)
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             },
@@ -18260,7 +18266,10 @@ pub(crate) fn make_neutral_texture(
         let from = from.ok_or_else(windows::core::Error::empty)?;
         let mut data = std::ptr::null_mut();
         from.Map(0, None, Some(&mut data))?;
+        // Alpha 0: an alpha-weighted layer (decal, makeup, tint) that has not
+        // arrived yet adds nothing, as with upstream's null zeros; RGB stays 0.5.
         std::ptr::write_bytes(data.cast::<u8>(), 0x80, 256);
+        *data.cast::<u8>().add(3) = 0;
         from.Unmap(0, None);
 
         let allocator: ID3D12CommandAllocator =

@@ -2040,6 +2040,7 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
+                let no_entry = found.no_entry();
                 let event = make_event_found(self.cpu(index), found.take());
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
@@ -2048,7 +2049,14 @@ impl HostHeap {
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                        crate::texevents::unshown(handle);
+                        if no_entry {
+                            // Made again once, when the entry arrives
+                            // (`crate::texevents::early_ready`), if the
+                            // record is still this one.
+                            crate::texevents::wait_entry(handle, key, &view);
+                        } else {
+                            crate::texevents::unshown(handle);
+                        }
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
                     (Some(_), None) => {}
@@ -4032,6 +4040,12 @@ pub(crate) mod texture_check {
     }
 }
 
+/// Whether the title's view `format` is an sRGB one: RGBA8, BC1, BC2, BC3,
+/// BGRA8, BGRX8 or BC7.
+fn title_view_is_srgb(format: u32) -> bool {
+    matches!(crate::resource::pc_format(format), 29 | 72 | 75 | 78 | 91 | 93 | 99)
+}
+
 /// Binds `Host`'s cached 1x1 mid-grey texture for a plain 2D SRV slot at `at`
 /// and returns its `'static` reference for [`HostHeap::keep_shown`].
 /// Everything else — including `TEXTURE2D_ARRAY`, where a 1-slice stand-in
@@ -4054,8 +4068,17 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static 
         null_for(view, at);
         return None;
     };
+    // Decided here, at the slot write: an sRGB title view reads the stand-in
+    // as a mid-tone (about 0.21 linear) rather than 0.5 linear (near white).
+    let srgb = match view {
+        View::Shader(_, Some(desc)) => title_view_is_srgb(desc[0]),
+        View::Placed(false, resource, desc) => {
+            title_view_is_srgb(if desc[0] == 0 { resource[8] } else { desc[0] })
+        }
+        _ => false,
+    };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format: if srgb { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB } else { DXGI_FORMAT_R8G8B8A8_UNORM },
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -5488,7 +5511,8 @@ mod tests {
                 })
                 .expect("direct queue");
             let tex = crate::host::make_neutral_texture(&host.device, &queue).expect("make_neutral_texture");
-            assert_eq!(readback_neutral_texel(&host.device, &queue, &tex), [0x80, 0x80, 0x80, 0x80]);
+            // Deliberate change: the stand-in's alpha is 0 so missing layers vanish (char texture washout fix).
+            assert_eq!(readback_neutral_texel(&host.device, &queue, &tex), [0x80, 0x80, 0x80, 0x00]);
         }
     }
 
@@ -5545,7 +5569,8 @@ mod tests {
             let null_array = null_like_desc(&[28, 5, 0, 0, 0, 0, 0, 0, 0, 0]).expect("2D array null desc");
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_array), slot1);
 
-            assert_eq!(readback_neutral_texel(&device, &direct_queue, &tex), [0x80, 0x80, 0x80, 0x80]);
+            // Deliberate change: the stand-in's alpha is 0 so missing layers vanish (char texture washout fix).
+            assert_eq!(readback_neutral_texel(&device, &direct_queue, &tex), [0x80, 0x80, 0x80, 0x00]);
 
             let n = info_queue.GetNumStoredMessages();
             let mut messages = Vec::new();
