@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1119,13 +1118,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = Scratch::take(PLAIN, size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
+                if let Some(data) = &bytes { out.copy_from_slice(&data[..]); }
                 else { read_into(request, out)?; }
                 Ok(size)
             })
@@ -1194,15 +1193,120 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::take(INFLATED, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(Source::Read(packed));
     }
     Ok(source)
+}
+
+/// A compressed request's bytes as a stage takes them: the title's memory
+/// (a memory source), or one of this worker's buffers ([`Scratch`]).
+enum Source {
+    Title(&'static [u8]),
+    Read(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Title(bytes) => bytes,
+            Source::Read(scratch) => scratch,
+        }
+    }
+}
+
+/// The buffers of a worker's requests: the bytes a request reads from its
+/// file (a plain source's, or a compressed one's) and the zlib stage's
+/// output before BCPack. Each was a fresh zeroed allocation per request,
+/// given back at its end: 1.5 GB of them in the first 30 s in a new area
+/// (924 of the allocator's commits in a test run), the allocator's pages
+/// committed, zeroed and decommitted again as the reads came and went. A
+/// worker keeps one buffer per use, up to [`SCRATCH_KEPT`] bytes each, and
+/// a request takes it and gives it back: its bytes are written whole
+/// before they are read (a read fills them or fails, the zlib stage's are
+/// cut to what it wrote), so a buffer kept is not zeroed again, only what a
+/// longer request adds to it. One of more is made for its request and
+/// freed after it, as before.
+const PLAIN: usize = 0;
+const SOURCE: usize = 1;
+const INFLATED: usize = 2;
+const SCRATCH_KEPT: usize = 4 << 20;
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<[Vec<u8>; 3]> = const { std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
+}
+
+/// One of this worker's buffers ([`PLAIN`], [`SOURCE`], [`INFLATED`]), of
+/// the length taken, given back to the worker when dropped.
+struct Scratch {
+    bytes: Vec<u8>,
+    slot: usize,
+}
+
+impl Scratch {
+    /// The worker's buffer `slot`, `len` bytes long. Bytes it held from an
+    /// earlier request are left as they are: the caller writes them all
+    /// before it reads them.
+    fn take(slot: usize, len: usize) -> Scratch {
+        // One longer than a kept buffer may be leaves the kept one where it
+        // is: made for its request and freed after it.
+        let mut bytes = if len > SCRATCH_KEPT {
+            Vec::new()
+        } else {
+            SCRATCH
+                .try_with(|s| s.try_borrow_mut().map(|mut s| std::mem::take(&mut s[slot])).unwrap_or_default())
+                .unwrap_or_default()
+        };
+        larp_gpu::mips::storage_buffer_kept(bytes.capacity() as u64, 0);
+        larp_gpu::mips::storage_buffer(len as u64, bytes.capacity() >= len);
+        if bytes.len() < len {
+            bytes.reserve_exact(len - bytes.len());
+            bytes.resize(len, 0);
+        } else {
+            bytes.truncate(len);
+        }
+        Scratch { bytes, slot }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes.capacity() == 0 || bytes.capacity() > SCRATCH_KEPT {
+            return;
+        }
+        let _ = SCRATCH.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut()
+                && s[self.slot].capacity() < bytes.capacity()
+            {
+                larp_gpu::mips::storage_buffer_kept(s[self.slot].capacity() as u64, bytes.capacity() as u64);
+                s[self.slot] = bytes;
+            }
+        });
+    }
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1293,17 +1397,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Title(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::take(SOURCE, size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Source::Read(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1406,6 +1510,39 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::{PLAIN, SCRATCH_KEPT, Scratch};
+
+    /// A worker's buffer given back is taken again by its next request:
+    /// the same memory, at the length asked, with no fresh allocation.
+    #[test]
+    fn a_workers_buffer_is_taken_again_by_its_next_request() {
+        let mut first = Scratch::take(PLAIN, 1000);
+        first[999] = 7;
+        let at = first.as_ptr();
+        drop(first);
+        let shorter = Scratch::take(PLAIN, 500);
+        assert_eq!(shorter.as_ptr(), at);
+        assert_eq!(shorter.len(), 500);
+        drop(shorter);
+        let longer = Scratch::take(PLAIN, 1000);
+        assert_eq!(longer.len(), 1000);
+    }
+
+    /// One longer than the cap is made for its request and freed after it:
+    /// the worker keeps what it kept before.
+    #[test]
+    fn a_buffer_over_the_cap_is_not_kept() {
+        let small = Scratch::take(PLAIN, 4096);
+        let at = small.as_ptr();
+        drop(small);
+        drop(Scratch::take(PLAIN, SCRATCH_KEPT + 1));
+        let again = Scratch::take(PLAIN, 4096);
+        assert_eq!(again.as_ptr(), at);
     }
 }
 

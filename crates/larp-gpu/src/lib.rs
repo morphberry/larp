@@ -51,8 +51,10 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod dlssnr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
+pub mod grain;
 pub mod mfg;
 pub mod slfg;
 pub mod ffx;
@@ -75,6 +77,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod prime;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

@@ -557,6 +557,14 @@ pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> Fi
 // guard over all the views of a page protects other views from other
 // threads) fails that `ReadFile`, and the title's retry opens it again;
 // `fread` has no such retry and reads beside instead (see there).
+//
+// The synchronous reads now read beside too ([`read_beside`]): reading in
+// place held title memory still for the whole disk read, and a change of
+// its mapping that met the buffer waited out the disk with the mapping table
+// held (`xmem.rs` `XMemMapPhysicalPages`), so every mapping call of every
+// title thread, the frame's included, waited for the drive while the world
+// streamed in. Only an overlapped read (the title issues none; said below
+// if one comes) still reads in place.
 
 pub extern "system" fn ReadFile(
     file: *mut c_void,
@@ -566,6 +574,9 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, SetLastError};
+    if overlapped.is_null() && !buffer.is_null() && !read.is_null() && len != 0 {
+        return read_beside(file, buffer, len, read);
+    }
     // Opened before the read; the consumers of the bytes are told once they
     // are in, whether the read succeeded or failed (part may be written).
     larp_gpu::kernel_write_begins(buffer as usize, len as usize);
@@ -600,6 +611,118 @@ pub extern "system" fn ReadFile(
     }
     larp_gpu::kernel_wrote(buffer as usize, len as usize);
     // The title reads the read's own error, not one of the telling's.
+    // SAFETY: plain call.
+    unsafe { SetLastError(error) };
+    done
+}
+
+/// What [`read_beside`] reads into: page-aligned (a handle opened without
+/// buffering needs an aligned buffer), one per reading thread, given back
+/// when the thread ends.
+struct Beside(*mut u8);
+
+impl Beside {
+    const LEN: usize = 1 << 20;
+
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: plain call; a fresh allocation.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), Self::LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        (!at.is_null()).then(|| Self(at.cast()))
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: ours, from `VirtualAlloc`, and no longer read into.
+        unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+/// A synchronous `ReadFile` of `len` bytes into `buffer`: read from the disk
+/// beside, a chunk at a time, holding nothing of title memory, then copied
+/// in from user mode, where a guarded block faults into the guard and a
+/// page in a mapping change's gap waits it out, like the title's own writes
+/// (as [`fread`] does). What the title sees is the kernel's: the bytes, the
+/// count, the file position, the return value and the last error of its last
+/// call. A short chunk (the end of the file) ends the read as a short read
+/// does; a chunk that fails ends it with that failure and the count of the
+/// bytes read before it (the disk failing partway, which one call would
+/// report with none).
+fn read_beside(file: *mut c_void, buffer: *mut u8, len: u32, read: *mut u32) -> i32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let host_read =
+        host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+    thread_local! {
+        static BESIDE: std::cell::RefCell<Option<Beside>> = const { std::cell::RefCell::new(None) };
+    }
+    let total = len as usize;
+    let read_into = |beside: *mut u8| {
+        let mut done = 0usize;
+        let (ok, error) = loop {
+            let want = (total - done).min(Beside::LEN);
+            let mut n = 0u32;
+            let ok = host_read(file, beside, want as u32, &mut n, std::ptr::null_mut());
+            // SAFETY: plain call.
+            let error = unsafe { GetLastError() };
+            let n = (n as usize).min(want);
+            if n > 0 {
+                // Opened before the copy; the consumers are told once the
+                // bytes are in.
+                larp_gpu::kernel_write_begins(buffer as usize + done, n);
+                // SAFETY: the title's buffer holds `len` bytes, and `done + n`
+                // is at most that; ours holds `want`.
+                unsafe { std::ptr::copy_nonoverlapping(beside, buffer.add(done), n) };
+                larp_gpu::kernel_wrote(buffer as usize + done, n);
+                done += n;
+            }
+            if ok == 0 || n < want || done == total {
+                break (ok, error);
+            }
+        };
+        // SAFETY: the caller passed a count to fill (checked not null).
+        unsafe { read.write(done as u32) };
+        // The title reads the read's own error, not one of the telling's.
+        // SAFETY: plain call.
+        unsafe { SetLastError(error) };
+        ok
+    };
+    let fresh = || match Beside::new() {
+        Some(beside) => read_into(beside.0),
+        // No memory for ours: the kernel reads in place, as before.
+        None => read_in_place(file, buffer, len, read),
+    };
+    BESIDE
+        .try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut slot) => {
+                if slot.is_none() {
+                    *slot = Beside::new();
+                }
+                match slot.as_ref() {
+                    Some(beside) => read_into(beside.0),
+                    None => read_in_place(file, buffer, len, read),
+                }
+            }
+            Err(_) => fresh(),
+        })
+        .unwrap_or_else(|_| fresh())
+}
+
+/// The read in place, held as before: for [`read_beside`] when it has no
+/// buffer of its own.
+fn read_in_place(file: *mut c_void, buffer: *mut u8, len: u32, read: *mut u32) -> i32 {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    larp_gpu::kernel_write_begins(buffer as usize, len as usize);
+    let (done, error) = {
+        let _held = larp_gpu::title_memory_reading(buffer as usize, len as usize);
+        let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+            file, buffer, len, read, std::ptr::null_mut(),
+        );
+        // SAFETY: plain call.
+        (done, unsafe { GetLastError() })
+    };
+    larp_gpu::kernel_wrote(buffer as usize, len as usize);
     // SAFETY: plain call.
     unsafe { SetLastError(error) };
     done
@@ -949,6 +1072,92 @@ mod tests {
             root.len() + 1 + tail_len
         );
         assert_eq!(rewritten, format!(r"\\?\C:\Games\Title\{tail_str}"));
+    }
+
+    /// A synchronous `ReadFile` read beside gives the title what the kernel
+    /// would: the bytes, the count, the file position, a short read at the
+    /// end, zero at the end, and the kernel's failure for a bad handle. Over
+    /// more than one chunk, with and without the system's buffering.
+    #[test]
+    fn read_beside_gives_what_the_kernel_reads_in_place() {
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GetLastError, INVALID_HANDLE_VALUE, SetLastError};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN, FILE_CURRENT, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ,
+            OPEN_EXISTING, SetFilePointerEx,
+        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+        const MIB: usize = 1 << 20;
+        let size = 2 * MIB + MIB / 2 + 123; // three chunks, the last short
+        let content: Vec<u8> = (0..size).map(|i| (i * 7 + i / 4096) as u8).collect();
+        let path = std::env::temp_dir().join(format!("larp-read-beside-{}.bin", std::process::id()));
+        std::fs::write(&path, &content).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let open = |flags| {
+            // SAFETY: plain call with a NUL-terminated path.
+            let h = unsafe {
+                CreateFileW(wide.as_ptr(), GENERIC_READ, FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, flags, std::ptr::null_mut())
+            };
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            h
+        };
+        let position = |h| {
+            let mut at = 0i64;
+            // SAFETY: plain call.
+            assert_ne!(unsafe { SetFilePointerEx(h, 0, &mut at, FILE_CURRENT) }, 0);
+            at as usize
+        };
+        let cap = 4 * MIB;
+        // SAFETY: a fresh, page-aligned allocation.
+        let buf = unsafe { VirtualAlloc(std::ptr::null(), cap, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!buf.is_null());
+        let bytes = |n: usize| unsafe { std::slice::from_raw_parts(buf, n) };
+
+        // Buffered: all of it asked, the end comes short; then zero at the end.
+        let h = open(FILE_ATTRIBUTE_NORMAL);
+        let mut n = 0xdead_beefu32;
+        assert_eq!(ReadFile(h, buf, cap as u32, &mut n, std::ptr::null_mut()), 1);
+        assert_eq!(n as usize, size);
+        assert_eq!(bytes(size), &content[..]);
+        assert_eq!(position(h), size);
+        assert_eq!(ReadFile(h, buf, cap as u32, &mut n, std::ptr::null_mut()), 1);
+        assert_eq!(n, 0);
+        // A part from the middle, across a chunk's end: the position moves by it.
+        // SAFETY: plain call.
+        assert_ne!(unsafe { SetFilePointerEx(h, 1000, std::ptr::null_mut(), FILE_BEGIN) }, 0);
+        let part = MIB + 5000;
+        assert_eq!(ReadFile(h, buf, part as u32, &mut n, std::ptr::null_mut()), 1);
+        assert_eq!(n as usize, part);
+        assert_eq!(bytes(part), &content[1000..1000 + part]);
+        assert_eq!(position(h), 1000 + part);
+        // SAFETY: ours.
+        unsafe { CloseHandle(h) };
+
+        // Unbuffered: whole sectors into an aligned buffer, read beside into
+        // an aligned buffer of ours.
+        let h = open(FILE_FLAG_NO_BUFFERING);
+        let whole = 2 * MIB;
+        assert_eq!(ReadFile(h, buf, whole as u32, &mut n, std::ptr::null_mut()), 1);
+        assert_eq!(n as usize, whole);
+        assert_eq!(bytes(whole), &content[..whole]);
+        assert_eq!(position(h), whole);
+        // SAFETY: ours.
+        unsafe { CloseHandle(h) };
+
+        // A bad handle: the kernel's own failure, count and error.
+        let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+        // SAFETY: plain calls.
+        unsafe { SetLastError(0) };
+        let mut kn = 7u32;
+        let kernel = (host_read(INVALID_HANDLE_VALUE, buf, 4096, &mut kn, std::ptr::null_mut()), kn, unsafe { GetLastError() });
+        unsafe { SetLastError(0) };
+        let mut on = 7u32;
+        let ours = (ReadFile(INVALID_HANDLE_VALUE, buf, 4096, &mut on, std::ptr::null_mut()), on, unsafe { GetLastError() });
+        assert_eq!(ours, kernel);
+
+        // SAFETY: ours, no longer read.
+        unsafe { VirtualFree(buf.cast(), 0, MEM_RELEASE) };
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

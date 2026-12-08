@@ -256,6 +256,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -495,6 +496,13 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+        let data_dir = larp_hle::runtime::title()
+            .settings_file()
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf);
+        println!("dlss 5         {}", larp_hle::dlssnr::prepare(data_dir.as_deref()));
     }
     Ok(())
 }
@@ -846,7 +854,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 20] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -917,6 +925,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("weather_fix", "LARP_WEATHER_FIX", |v| (v == "0").then_some("0")),
+        ("weather_season_sync", "LARP_WEATHER_SEASON_SYNC", |v| (v == "0").then_some("0")),
         ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
             "50" => Some("50"),
             "60" => Some("60"),

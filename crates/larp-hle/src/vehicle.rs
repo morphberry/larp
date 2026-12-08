@@ -90,6 +90,8 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The 1.0.2.1 image, for [`is_cutscene`] (set whatever the vehicle features are).
+static TITLE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
@@ -196,6 +198,11 @@ pub fn keyboard_driving() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    // The cutscene probe of the film grain row (`larp_gpu::grain`), whatever else is on.
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        TITLE.store(base, Ordering::Release);
+        larp_gpu::grain::set_cutscene_probe(is_cutscene);
+    }
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
@@ -427,6 +434,27 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
             (false, "gameplay")
         }
     }
+}
+
+/// A cutscene, for the film grain row (`larp_gpu::grain`): in play (no front end, pause or map,
+/// a local player) and the dominant rendered camera director is a director and none of the
+/// gameplay one and the two cinematic-camera ones (the in-play cinematic camera keeps its
+/// gameplay look). What remains is the cutscene director and the script's camera directors.
+fn cutscene_in(base: usize) -> bool {
+    // SAFETY: `.data` globals of the 1.0.2.1 image (or a test arena covering them).
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
+        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
+        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay && dominant != cin_a && dominant != cin_b
+    }
+}
+
+/// [`cutscene_in`] of the title, if it is build 1.0.2.1 and in play.
+pub fn is_cutscene() -> bool {
+    let base = TITLE.load(Ordering::Acquire);
+    base != 0 && in_play(base) && cutscene_in(base)
 }
 
 /// Returns `true` when the title's Cinematic Camera (or another non-gameplay camera
@@ -730,6 +758,21 @@ mod tests {
         assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
         assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
         assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+    }
+
+    #[test]
+    fn a_cutscene_is_a_dominant_director_that_is_neither_gameplay_nor_cinematic() {
+        let mut arena = vec![0u8; CAM_GAMEPLAY_DIRECTOR + 0x10];
+        let base = arena.as_mut_ptr() as usize;
+        let put = |arena: &mut Vec<u8>, at: usize, v: u64| arena[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        let (gameplay, cin_a, cin_b, cut) = (0x1_0000u64, 0x2_0000u64, 0x3_0000u64, 0x4_0000u64);
+        put(&mut arena, CAM_GAMEPLAY_DIRECTOR, gameplay);
+        put(&mut arena, CAM_CINEMATIC_DIRECTOR, cin_a);
+        put(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, cin_b);
+        for (dominant, cutscene) in [(gameplay, false), (cin_a, false), (cin_b, false), (cut, true), (0, false), (0x10, false)] {
+            put(&mut arena, CAM_DOMINANT_DIRECTOR, dominant);
+            assert_eq!(cutscene_in(base), cutscene, "dominant {dominant:#x}");
+        }
     }
 
     #[test]

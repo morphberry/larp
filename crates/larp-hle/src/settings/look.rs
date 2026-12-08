@@ -77,8 +77,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
+            ("look.section.screen_effects", &["vignette", "film_grain", "motion_blur"]),
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.world", &["+weather_fix", "+weather_season_sync"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -116,12 +118,30 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
+        "look.tab.dlss5",
+        &[
+            ("look.section.dlss5_core", &["dlss_nr", "dlss_nr_preset", "dlss_nr_style", "dlss_nr_passes", "dlss_nr_split"]),
+            (
+                "look.section.dlss5_appearance",
+                &[
+                    "dlss_nr_intensity",
+                    "dlss_nr_local_tone",
+                    "dlss_nr_local_structure",
+                    "dlss_nr_auto_mask",
+                    "dlss_nr_skin_structure",
+                    "dlss_nr_mask_blend",
+                ],
+            ),
+            ("look.section.dlss5_guides", &["dlss_nr_blend", "dlss_nr_mix", "dlss_nr_depth", "dlss_nr_mvec"]),
+        ],
+    ),
+    (
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.blur", &["motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
 ];

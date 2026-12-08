@@ -500,6 +500,129 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
+/// `LARP_PSO_PRECOMPILE`: whether this start's hold creates every listed
+/// pipeline whose shaders are stored, from its blob when there, keeping only
+/// those it keeps anyway (none passed over).
+///
+/// NVIDIA's driver rebuilds a pipeline from a cached blob as if from nothing
+/// (0.3-3 s for the large ones) unless its own shader cache already holds
+/// it; with it, a create takes a few ms. A start that passes the blobbed
+/// ones over leaves each to its first draw, which then waits for the full
+/// build whenever the driver's cache lost it (a new driver, a cleared
+/// cache). So once per driver the hold can create them all, which offers
+/// each to the driver's cache. Opt-in: `auto`: on native Windows with a
+/// discrete NVIDIA card, when `driver-cache.txt` in the cache folder does not
+/// name this adapter, driver and capture mode ([`precompile_done`] writes it
+/// at the hold's end); `1`: every start; unset or anything else: never, as
+/// before. Without blobs every pipeline is made at the hold anyway.
+pub(crate) fn precompile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let why = match precompile_mode(std::env::var("LARP_PSO_PRECOMPILE").ok().as_deref()) {
+            PrecompileMode::Every => Some("LARP_PSO_PRECOMPILE=1"),
+            PrecompileMode::Off => None,
+            PrecompileMode::Auto => {
+                let nvidia = crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+                let marked = marker_path().and_then(|p| std::fs::read_to_string(p).ok());
+                match driver_tag() {
+                    Some(tag) if nvidia && !marker_names(marked.as_deref(), &tag) => {
+                        Some("the driver's shader cache was not filled for this driver")
+                    }
+                    _ => None,
+                }
+            }
+        };
+        if let Some(why) = why {
+            tracing::info!(why, "pipelines: this start makes every listed one once (driver shader cache), keeping only those kept anyway");
+        }
+        why.is_some()
+    })
+}
+
+/// What `LARP_PSO_PRECOMPILE` asks for ([`precompile`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrecompileMode {
+    /// Unset or anything else: never (the default).
+    Off,
+    /// `auto`: once per adapter and driver on a discrete NVIDIA card.
+    Auto,
+    /// `1`: every start.
+    Every,
+}
+
+fn precompile_mode(raw: Option<&str>) -> PrecompileMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") => PrecompileMode::Every,
+        Some("auto") => PrecompileMode::Auto,
+        _ => PrecompileMode::Off,
+    }
+}
+
+/// The identity the blobs are scoped to ([`WindowsIdentity`]: adapter,
+/// driver and PIX capture mode), as one line; `None` where there is none
+/// (no native device identity, as under Wine).
+fn driver_tag() -> Option<String> {
+    WINDOWS_IDENTITY.get().copied().flatten().map(|identity| tag_of(&identity))
+}
+
+/// [`driver_tag`] of `identity`. The capture mode is part of it as it is of
+/// the blob folder's name, so a plain start's marker never stands for a PIX
+/// start's or the other way round.
+fn tag_of(identity: &WindowsIdentity) -> String {
+    let mode = if identity.pix { "pix" } else { "plain" };
+    format!("{}:{:016x}:{mode}", blake3::Hash::from_bytes(identity.adapter), identity.driver)
+}
+
+/// Whether the text of `driver-cache.txt` (if the file was there) names
+/// `tag`, ignoring surrounding whitespace.
+fn marker_names(marked: Option<&str>, tag: &str) -> bool {
+    marked.map(str::trim) == Some(tag)
+}
+
+fn marker_path() -> Option<PathBuf> {
+    Some(dir()?.join("driver-cache.txt"))
+}
+
+/// What `driver-cache.txt` says after a pass in which the host failed to
+/// create `failed` pipelines, the file having said `previous`: `tag` when
+/// every one was created, or when the pass before had failures too (one
+/// retry, so a pipeline the driver always refuses does not make every start
+/// repeat the pass); else `tag` marked partial, which no start's tag matches
+/// ([`marker_names`]), so the next `auto` start makes the pass again.
+fn marker_after(previous: Option<&str>, tag: &str, failed: u64) -> String {
+    let partial = format!("{tag} partial");
+    if failed == 0 || previous.map(str::trim) == Some(partial.as_str()) {
+        tag.to_owned()
+    } else {
+        partial
+    }
+}
+
+/// The hold created every listed pipeline with [`precompile`] on: notes this
+/// adapter, driver and capture mode, so later `auto` starts pass the blobbed
+/// ones over again, unless the host failed to create some ([`marker_after`]).
+/// Best effort: D3D12 does not say what the driver's shader cache kept (a
+/// full cache evicts, and a cache folder copied from another PC carries a
+/// marker this PC's driver cache never matched).
+pub(crate) fn precompile_done() {
+    if !precompile() {
+        return;
+    }
+    let (Some(path), Some(tag)) = (marker_path(), driver_tag()) else { return };
+    let failed = FAILED.load(Relaxed);
+    let previous = std::fs::read_to_string(&path).ok();
+    let marker = marker_after(previous.as_deref(), &tag, failed);
+    if let Err(e) = std::fs::write(&path, format!("{marker}\n")) {
+        tracing::warn!(error = %e, path = %path.display(), "pipelines: the driver cache note is not written");
+    } else if failed == 0 {
+        tracing::info!(driver = %tag, "pipelines: every listed pipeline was created once for this driver (its shader cache is offered them; best effort)");
+    } else if marker == tag {
+        tracing::warn!(failed, driver = %tag, "pipelines: the host failed to create some at the pass again; not retried, later starts pass the blobbed ones over");
+    } else {
+        tracing::warn!(failed, driver = %tag, "pipelines: the host failed to create some at the pass; the next start (auto) makes it once more");
+    }
+}
+
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
@@ -675,6 +798,11 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// Pipelines the host could not create at all, without a blob (after a
+/// refused one, if any): [`precompile_done`] does not mark the driver's
+/// cache filled after a pass with these.
+static FAILED: AtomicU64 = AtomicU64::new(0);
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned at once in every case.
@@ -754,7 +882,9 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None).inspect_err(|_| {
+            FAILED.fetch_add(1, Relaxed);
+        })?
     };
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);

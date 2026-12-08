@@ -2956,9 +2956,14 @@ impl State {
     ) -> u32 {
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Added to the row of every other user-data read (`USER_ZERO`).
+        if kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -3070,6 +3075,12 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
+        // The film grain left out (`crate::grain`): the grainless twin, when the pipeline has
+        // one made, in its place (the same geometry stage, as the draw was checked for).
+        let p = match crate::grain::left_out_now().then(|| crate::pipeline::grainless_pipeline(self.pipeline as This)) {
+            Some(Some(g)) if g.rects == p.rects && g.mesh == p.mesh => g,
+            _ => p,
+        };
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
@@ -3295,8 +3306,17 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            if p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+            } else {
+                // Its first bind: timed for `crate::prime::line`.
+                let t = std::time::Instant::now();
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+                crate::prime::first_bind(p.primed, t.elapsed().as_micros() as u64);
+                p.bound.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -6976,6 +6996,8 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
+                let first = !p.executed.load(std::sync::atomic::Ordering::Relaxed);
+                let t = first.then(std::time::Instant::now);
                 list.list.ExecuteIndirect(
                     &signature,
                     max,
@@ -6983,7 +7005,12 @@ impl State {
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                );
+                if let Some(t) = t {
+                    // Its first indirect execution: timed for `crate::prime::line`.
+                    crate::prime::first_execute(p.primed, t.elapsed().as_micros() as u64);
+                    p.executed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         };
         #[cfg(feature = "diagnostics")]

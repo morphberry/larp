@@ -64,11 +64,19 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// When (host ms) a budgeted wait first dropped a draw or dispatch with
+    /// this pipeline, 0 if never. It is budget-dropped again only within
+    /// [`drop_grace`] of that (`ready` waits in full after), so a one-time
+    /// draw unknown to [`Pending::lasting`] is lost for that long at most,
+    /// not forever (#335). With a single drop, a pipeline still being made
+    /// from nothing (0.3-1.2 s) at its next ask held that frame for the rest.
+    dropped_at_ms: AtomicU64,
+    /// The latest frame a budget wait dropped a draw with it in, `u64::MAX`
+    /// if none: within the grace a draw is dropped again only up to two
+    /// frames after it ([`asked_each_frame`]). Only raised
+    /// ([`note_drop_frame`]): a thread that read its frame before another
+    /// thread's drop in a later frame does not set it back.
+    dropped_frame: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -104,7 +112,8 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at_ms: AtomicU64::new(0),
+            dropped_frame: AtomicU64::new(u64::MAX),
             base: None,
         }
     }
@@ -125,7 +134,8 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_at_ms: AtomicU64::new(0),
+            dropped_frame: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
         }
     }
@@ -192,7 +202,13 @@ impl Pending {
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
-        let warming = self.needs_blob_only(keep_resident);
+        // With `blobs::precompile` (once per driver on NVIDIA) the hold passes
+        // none over, by blob or by the warm manifest: each listed one is
+        // created, from its blob when there, and let go below unless kept
+        // anyway. Only while the title is held: after the hold, one the
+        // title creates is passed over as before.
+        let warming = self.needs_blob_only(keep_resident)
+            && !(HOLD.load(Ordering::Relaxed) && super::blobs::precompile());
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -311,6 +327,15 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// Whether it writes a color target (`NumRenderTargets > 0`). Within
+    /// the grace only such a pipeline is dropped again ([`may_drop`]): a
+    /// depth-only one (a shadow map, a depth pre-pass) can fill a cache a
+    /// piece at a time, a different piece each frame with the same pipeline,
+    /// so a dropped draw of it would not be drawn again.
+    fn draws_color(&self) -> bool {
+        self.graphics.as_deref().is_some_and(|g| g.targets.NumRenderTargets > 0)
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -645,7 +670,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            // Once the drop grace is spent, the next ask waits in full.
+            !may_drop(p, frame),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -658,10 +684,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    // Lost a draw to the budget: within the grace the next asks
+                    // may be dropped too, then they wait in full (below), so an
+                    // unknown one-time draw is lost for the grace at most.
+                    let _ = p.dropped_at_ms.compare_exchange(0, drop_stamp(), Ordering::Relaxed, Ordering::Relaxed);
+                    note_drop_frame(&p.dropped_frame, frame);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -728,6 +755,121 @@ fn quad_variant_waits() -> bool {
         }
         on
     })
+}
+
+/// How long after its first budget drop a pipeline may still be dropped:
+/// `LARP_PIPELINE_DROP_GRACE_MS` (opt-in; default 0 = a single drop).
+fn drop_grace() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| parse_drop_grace(std::env::var("LARP_PIPELINE_DROP_GRACE_MS").ok().as_deref()))
+}
+
+/// [`drop_grace`]'s value: whole ms, 0 (off) when unset or not a number.
+/// Off by default: repeated drops can leave state the title carries across
+/// frames wrong for the rest of the run (#942 review).
+fn parse_drop_grace(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Whether a budgeted wait may drop a draw with `p` now ([`drop_grace`]).
+/// Only [`budgeted_wait`]'s budget arm uses it: a quad mask variant that is
+/// not lasting is skipped before the budget (`SkipQuadVariant`), and a
+/// lasting pipeline takes the default path, so the grace applies to the
+/// normal non-lasting pipelines alone. The clock is read only for a pipeline
+/// already dropped with a grace set: without one this is the single drop
+/// (#335) exactly.
+fn may_drop(p: &Pending, frame: u64) -> bool {
+    let dropped_at = p.dropped_at_ms.load(Ordering::Relaxed);
+    if dropped_at == 0 {
+        return true;
+    }
+    let grace = drop_grace();
+    grace != 0
+        && p.draws_color()
+        && asked_each_frame(p.dropped_frame.load(Ordering::Relaxed), frame)
+        && may_drop_at(dropped_at, crate::host::now_ms(), grace)
+}
+
+/// Whether an ask in `frame` comes at most two frames after the pipeline's
+/// latest budget drop (`dropped`), or before it: a draw the title repeats
+/// every frame, which the next frame draws again. A pipeline not asked for
+/// for longer since its last drop (a one-time or occasional draw: a cache
+/// fill, a simulation's set-up) waits in full at its next ask, so within
+/// the grace a one-shot draw is still dropped once at most, exactly as with
+/// the single drop.
+///
+/// `frame` is the frames-begun count ([`crate::frame::current`]), raised
+/// on the thread whose frame-origin wait ends, and read by each recording
+/// thread when it asks: one title frame's ask can read it just before a
+/// raise and the next frame's just after the one after, two apart for a
+/// draw made every frame. An ask that read its frame before another
+/// thread's drop in a later frame (`frame < dropped`) is in that run of
+/// frames too. Before (in a test run) only the drop's frame
+/// and the next counted, and a drop could set the frame back
+/// ([`note_drop_frame`]).
+fn asked_each_frame(dropped: u64, frame: u64) -> bool {
+    dropped != u64::MAX && frame <= dropped.saturating_add(2)
+}
+
+/// Records a budget drop in `frame` ([`Pending::dropped_frame`]): raised
+/// only, from none (`u64::MAX`) to the first frame.
+fn note_drop_frame(dropped_frame: &AtomicU64, frame: u64) {
+    let _ = dropped_frame.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |was| {
+        (was == u64::MAX || frame > was).then_some(frame)
+    });
+}
+
+/// Why [`may_drop`] said no for `p` in `frame` (said with a long wait in
+/// [`wait_for`]): read before the wait, from what the decision read.
+#[derive(Clone, Copy)]
+struct Refusal {
+    reason: &'static str,
+    since_first_drop_ms: Option<u64>,
+    last_drop_frame: Option<u64>,
+    first_asked_frame: u64,
+    draws_color: bool,
+}
+
+fn refusal(p: &Pending, frame: u64) -> Refusal {
+    let dropped_at = p.dropped_at_ms.load(Ordering::Relaxed);
+    let dropped = p.dropped_frame.load(Ordering::Relaxed);
+    let grace = drop_grace();
+    let since = (dropped_at > 1 && grace != 0).then(|| crate::host::now_ms().saturating_sub(dropped_at));
+    let reason = if p.lasting() {
+        "lasting"
+    } else if dropped_at == 0 {
+        "never dropped"
+    } else if grace == 0 {
+        "no grace"
+    } else if !p.draws_color() {
+        "depth only"
+    } else if !asked_each_frame(dropped, frame) {
+        "not asked each frame"
+    } else if since.is_some_and(|ms| ms >= grace) {
+        "grace spent"
+    } else {
+        "none"
+    };
+    Refusal {
+        reason,
+        since_first_drop_ms: since,
+        last_drop_frame: (dropped != u64::MAX).then_some(dropped),
+        first_asked_frame: p.asked.load(Ordering::Relaxed),
+        draws_color: p.draws_color(),
+    }
+}
+
+/// The stamp of a pipeline's first budget drop ([`Pending::dropped_at_ms`]):
+/// the host clock with a grace set, else just "dropped" (1), so with the
+/// switch unset no clock is read where the single drop read none.
+fn drop_stamp() -> u64 {
+    if drop_grace() == 0 { 1 } else { crate::host::now_ms().max(1) }
+}
+
+/// [`may_drop`] at host ms `now`: never dropped (`dropped_at` 0), or first
+/// dropped less than `grace` ms ago. A grace of 0 allows the first drop only.
+fn may_drop_at(dropped_at: u64, now: u64, grace: u64) -> bool {
+    dropped_at == 0 || now.saturating_sub(dropped_at) < grace
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -875,6 +1017,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             }
         }
     }
+    let refused = refusal(p, frame);
     let started = Instant::now();
     let here = claim(p);
     if here {
@@ -930,6 +1073,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
                 compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
                 blocked_ms_total = format_args!("{:.3}", blocked_ms()),
+                not_dropped_because = refused.reason,
+                since_first_drop_ms = ?refused.since_first_drop_ms,
+                last_drop_frame = ?refused.last_drop_frame,
+                first_asked_frame = refused.first_asked_frame,
+                draws_color = refused.draws_color,
                 "pipeline: a draw or dispatch waited for its pipeline in play"
             );
         }
@@ -946,8 +1094,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
 }
 
-/// A wait for a pipeline long enough to be seen as a hitch.
-const LONG_WAIT: Duration = Duration::from_millis(250);
+/// A wait for a pipeline long enough to be seen as a hitch: a frame over
+/// 100 ms. (At 250 ms, in a test run, a 252 ms frame with two workers
+/// in the driver from 58 ms before it left no line.)
+const LONG_WAIT: Duration = Duration::from_millis(100);
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
 /// once the title has its input (while it is held at its menu every draw
@@ -1658,11 +1808,13 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            // The once-per-driver pass is shown as the one-time compile.
+            let loading_cache = loaded > 0 && loaded >= compiled && !(HOLD.load(Ordering::Relaxed) && super::blobs::precompile());
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    super::blobs::precompile_done();
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
@@ -2622,6 +2774,67 @@ mod tests {
     }
 
     #[test]
+    fn drop_grace_parses_whole_ms_and_is_off_by_default() {
+        assert_eq!(parse_drop_grace(None), 0);
+        assert_eq!(parse_drop_grace(Some("")), 0);
+        assert_eq!(parse_drop_grace(Some("invalid")), 0);
+        assert_eq!(parse_drop_grace(Some("-5")), 0);
+        assert_eq!(parse_drop_grace(Some("0")), 0);
+        assert_eq!(parse_drop_grace(Some(" 250 ")), 250);
+    }
+
+    #[test]
+    fn may_drop_allows_retries_only_within_the_grace() {
+        // Never dropped: always allowed, whatever the grace.
+        assert!(may_drop_at(0, 5_000, 0));
+        assert!(may_drop_at(0, 5_000, 1500));
+        // Grace 0: the first drop only (the single drop of #335).
+        assert!(!may_drop_at(5_000, 5_000, 0));
+        assert!(!may_drop_at(5_000, 5_001, 0));
+        // Within the grace: retried drops allowed.
+        assert!(may_drop_at(5_000, 5_000, 1500));
+        assert!(may_drop_at(5_000, 6_499, 1500));
+        // Past the grace: the draw waits in full.
+        assert!(!may_drop_at(5_000, 6_500, 1500));
+        assert!(!may_drop_at(5_000, 60_000, 1500));
+        // A clock behind the drop's stamp counts as within the grace.
+        assert!(may_drop_at(5_000, 4_000, 1500));
+    }
+
+    #[test]
+    fn grace_drops_again_only_a_draw_asked_on_every_frame() {
+        // Never dropped: no retry window.
+        assert!(!asked_each_frame(u64::MAX, 10));
+        // Same frame (another draw with it), the next frame, or two on (the
+        // frames-begun count read by a recording thread either side of the
+        // origin's raise): may drop again.
+        assert!(asked_each_frame(10, 10));
+        assert!(asked_each_frame(10, 11));
+        assert!(asked_each_frame(10, 12));
+        // A frame read before another thread's later drop.
+        assert!(asked_each_frame(10, 9));
+        // Longer without it since the last drop: an occasional or one-time
+        // draw, which waits in full.
+        assert!(!asked_each_frame(10, 13));
+        assert!(!asked_each_frame(10, 500));
+        // No overflow at the counter's end.
+        assert!(asked_each_frame(u64::MAX - 1, u64::MAX));
+        assert!(asked_each_frame(u64::MAX - 2, u64::MAX));
+    }
+
+    #[test]
+    fn a_drop_frame_is_only_raised() {
+        let f = AtomicU64::new(u64::MAX);
+        note_drop_frame(&f, 10);
+        assert_eq!(f.load(Ordering::Relaxed), 10);
+        note_drop_frame(&f, 12);
+        assert_eq!(f.load(Ordering::Relaxed), 12);
+        // A thread that read frame 11 before the drop in 12 stores it late.
+        note_drop_frame(&f, 11);
+        assert_eq!(f.load(Ordering::Relaxed), 12);
+    }
+
+    #[test]
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
@@ -2670,6 +2883,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            grainless: false,
+            twin: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }

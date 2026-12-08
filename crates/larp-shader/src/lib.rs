@@ -45,6 +45,15 @@ pub enum ShaderError {
 /// tables read by the code of `emit::by_hash` and `emit::sites`): each
 /// translation is kept by what of them applies to its program instead
 /// ([`emit::rules_for`]).
+///
+/// `frozen/` holds the text of `emit/by_hash.rs`, `emit/mod.rs` and this file
+/// as they were before the vignette switch (`emit::ask_vignette`), which they
+/// stand for here: that change translates no program differently but the
+/// thirteen its table names (`emit/by_hash/no_vignette.rs`), whose keys change
+/// by [`emit::rules_for`] as any table entry's do, so the translations kept of
+/// every other program stay usable. The same holds for the film grain's
+/// (`emit::with_grain_left_out`, `emit/by_hash/no_grain.rs`): only the
+/// grainless twins made inside it have keys with its entries.
 pub fn sources() -> &'static [&'static str] {
     &[
         include_str!("bvh.rs"),
@@ -55,7 +64,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/buffer_tests.rs"),
-        include_str!("emit/by_hash.rs"),
+        include_str!("frozen/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/halves.rs"),
@@ -64,7 +73,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/lower/perm.rs"),
         include_str!("emit/made.rs"),
-        include_str!("emit/mod.rs"),
+        include_str!("frozen/emit_mod.rs"),
         include_str!("emit/own_bits.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/rayquery.rs"),
@@ -80,7 +89,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("gfx10/sp3.rs"),
         include_str!("io.rs"),
         include_str!("ir.rs"),
-        include_str!("lib.rs"),
+        include_str!("frozen/lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
         include_str!("spill.rs"),
