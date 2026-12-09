@@ -60,6 +60,29 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// A heap's size with `LARP_MEM_HEAPS` (on unless `=0`): half, so that a heap's free tail
+/// (a heap is made whole when a piece finds no room) and the spare kept
+/// empty of each kind hold half as much; still two of the largest pieces.
+/// A test run held 17 heaps of the card's kind (2,176 MB) at the end.
+const HEAP_SMALL: u64 = 64 << 20;
+
+/// The size of the heaps made from now on, decided once
+/// (`LARP_MEM_HEAPS`).
+fn heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let small = crate::wcdemand::default_on(std::env::var("LARP_MEM_HEAPS").ok().as_deref());
+        if small {
+            tracing::info!(heap_mb = HEAP_SMALL >> 20, "placed buffers (LARP_MEM_HEAPS): heaps of the smaller size");
+        }
+        size_for(small)
+    })
+}
+
+/// A heap's size, small (`LARP_MEM_HEAPS`, the default) or not (`=0`).
+fn size_for(small: bool) -> u64 {
+    if small { HEAP_SMALL } else { HEAP }
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -87,6 +110,8 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Its size ([`heap_size`] when it was made).
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +120,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -166,8 +191,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let size = heap_size();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +220,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    static GAUGES: std::sync::Once = std::sync::Once::new();
+    GAUGES.call_once(register_gauges);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
+    crate::d3dtags::heap(if kind == Kind::Card { "layer-heaps-card" } else { "layer-heaps-pc" }, &heap);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +232,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -259,7 +288,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -452,6 +481,26 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     Some(Tiles { heap, number, at, len, kind, pool })
 }
 
+/// Bytes free in the heaps of the card's kind (`card`) or of the others:
+/// what the heaps hold beyond their pieces, for the memory lines' gauges
+/// ([`register_gauges`]).
+fn free_in(card: bool) -> u64 {
+    pools()
+        .iter()
+        .enumerate()
+        .filter(|&(kind, _)| (kind == Kind::Card as usize) == card)
+        .flat_map(|(_, p)| p.heaps.iter().flatten())
+        .map(|h| h.free_bytes)
+        .sum()
+}
+
+/// The heaps' free bytes join the memory lines (`crate::memtags`), read on
+/// their thread once a minute: the fill the heaps' size is judged by.
+pub(crate) fn register_gauges() {
+    crate::memtags::register_gauge("layer-heaps-card free (heaps.rs)", || free_in(true));
+    crate::memtags::register_gauge("layer-heaps-pc free (heaps.rs)", || free_in(false));
+}
+
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
@@ -463,4 +512,27 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `LARP_MEM_HEAPS`: off, the heaps keep their size; on, half, still
+    /// holding two of the largest pieces cut from a heap.
+    #[test]
+    fn the_smaller_heaps_hold_the_largest_piece_and_off_keeps_the_size() {
+        assert_eq!(size_for(false), 128 << 20, "off: as before");
+        assert_eq!(size_for(true), 64 << 20);
+        assert!(size_for(true) >= 2 * MOST);
+        assert!(size_for(true).is_multiple_of(STEP));
+        assert!(!crate::wcdemand::switch_on(None) && !crate::wcdemand::switch_on(Some("0")));
+        assert!(crate::wcdemand::switch_on(Some("1")));
+        // The memory switches are on unless set to 0.
+        assert!(crate::wcdemand::default_on(None) && crate::wcdemand::default_on(Some("1")));
+        assert!(!crate::wcdemand::default_on(Some("0")) && !crate::wcdemand::default_on(Some(" 0 ")));
+        if std::env::var_os("LARP_MEM_HEAPS").is_none() {
+            assert_eq!(heap_size(), HEAP_SMALL, "unset: the smaller heaps");
+        }
+    }
 }

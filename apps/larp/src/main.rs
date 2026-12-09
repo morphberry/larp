@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod subrender;
 mod translate;
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -212,9 +213,84 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Whether the process's allocator (mimalloc) owns `address`: the question
+/// `larp_gpu::memtags` asks, on its own thread once a minute, to name the
+/// allocator's arenas among the process's large private allocations.
+fn allocator_owns(address: usize) -> bool {
+    unsafe extern "C" {
+        fn mi_is_in_heap_region(p: *const std::ffi::c_void) -> bool;
+    }
+    // SAFETY: mimalloc's own query; any address may be asked, it only
+    // looks it up in the allocator's arenas.
+    unsafe { mi_is_in_heap_region(address as *const std::ffi::c_void) }
+}
+
+/// mimalloc's option `mi_option_purge_delay` (index 15 of `mi_option_t` in
+/// the bundled v3 3.3.2 `mimalloc.h`).
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+/// The purge delay `LARP_MEM_MI_PURGE=1` sets, in ms: a tenth of v3's
+/// default (1000 ms). mimalloc decommits memory freed back to its arenas
+/// once this delay has passed (`purge_decommits` is on by default; v3's
+/// `arena_purge_mult` is 1, so arenas wait the same), so freed memory stops
+/// counting against the commit sooner. Not 0: that purges on the freeing
+/// thread at once, a decommit per freed span on our busiest threads and a
+/// commit again when the span is reused, the churn the delay is there to
+/// batch (v2 used 10 ms; the expiry is checked as the allocator runs, so
+/// any delay is a lower bound).
+const MI_PURGE_MS: i64 = 100;
+
+/// The purge delay to set: none unless `switch` (`LARP_MEM_MI_PURGE`) is
+/// `1`; then `value` (`LARP_MEM_MI_PURGE_MS`, 0 to 1000) or
+/// [`MI_PURGE_MS`].
+fn purge_delay_ms(switch: Option<&str>, value: Option<&str>) -> Option<i64> {
+    if !larp_gpu::wcdemand::switch_on(switch) {
+        return None;
+    }
+    Some(
+        value
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|ms| (0..=1000).contains(ms))
+            .unwrap_or(MI_PURGE_MS),
+    )
+}
+
+/// `LARP_MEM_MI_PURGE=1`: sets mimalloc's purge delay once, first thing in
+/// `main` ([`MI_PURGE_MS`]). The delay set and read back, for the log.
+fn set_mimalloc_purge_delay() -> Option<(i64, i64)> {
+    let ms = purge_delay_ms(
+        std::env::var("LARP_MEM_MI_PURGE").ok().as_deref(),
+        std::env::var("LARP_MEM_MI_PURGE_MS").ok().as_deref(),
+    )?;
+    Some((ms, mimalloc_purge_delay(Some(ms))))
+}
+
+/// Sets mimalloc's purge delay to `ms` if given; the delay it reads back.
+fn mimalloc_purge_delay(ms: Option<i64>) -> i64 {
+    unsafe extern "C" {
+        fn mi_option_set(option: i32, value: std::ffi::c_long);
+        fn mi_option_get(option: i32) -> std::ffi::c_long;
+    }
+    // SAFETY: mimalloc's own option calls, a known option and a value in
+    // its range.
+    unsafe {
+        if let Some(ms) = ms {
+            mi_option_set(MI_OPTION_PURGE_DELAY, ms as std::ffi::c_long);
+        }
+        i64::from(mi_option_get(MI_OPTION_PURGE_DELAY))
+    }
+}
+
 fn main() -> Result<()> {
+    larp_gpu::memtags::set_allocator_probe(allocator_owns);
+    // `LARP_DIAG_MEM=1` only: count who reserves, commits and maps big
+    // memory (`larp_gpu::memsites`), from the first moment. Unset: nothing.
+    larp_gpu::memsites::install_from_env();
+    let purge = set_mimalloc_purge_delay();
     agility::choose();
     larp_core::logging::init();
+    if let Some((ms, read)) = purge {
+        tracing::info!(set_ms = ms, read_back_ms = read, "mimalloc (LARP_MEM_MI_PURGE): purge delay set");
+    }
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -312,8 +388,32 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, purge_delay_ms, Cli, MI_PURGE_MS};
     use clap::Parser;
+
+    /// `LARP_MEM_MI_PURGE`: off unless `1` (nothing set: mimalloc's own
+    /// delay, as before); on, the default or a value in range.
+    #[test]
+    fn the_purge_delay_is_set_only_when_switched_on() {
+        assert_eq!(purge_delay_ms(None, Some("5")), None);
+        assert_eq!(purge_delay_ms(Some("0"), None), None);
+        assert_eq!(purge_delay_ms(Some("on"), None), None);
+        assert_eq!(purge_delay_ms(Some("1"), None), Some(MI_PURGE_MS));
+        assert_eq!(purge_delay_ms(Some(" 1 "), Some("0")), Some(0));
+        assert_eq!(purge_delay_ms(Some("1"), Some("250")), Some(250));
+        assert_eq!(purge_delay_ms(Some("1"), Some("5000")), Some(MI_PURGE_MS), "out of range");
+        assert_eq!(purge_delay_ms(Some("1"), Some("x")), Some(MI_PURGE_MS));
+    }
+
+    /// The option is mimalloc's purge delay: v3's default (1000 ms) before,
+    /// the value set after, and back.
+    #[test]
+    fn the_purge_delay_option_round_trips() {
+        let before = super::mimalloc_purge_delay(None);
+        assert_eq!(before, 1000, "mimalloc v3's default purge delay");
+        assert_eq!(super::mimalloc_purge_delay(Some(MI_PURGE_MS)), MI_PURGE_MS);
+        assert_eq!(super::mimalloc_purge_delay(Some(before)), before);
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {

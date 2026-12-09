@@ -269,6 +269,13 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// made from (`crate::rt`: a structure view whose top level was built
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
+/// The key of the record at `handle` (the generation and index words, as a
+/// slot's `made` key), 0 when it is no view.
+pub(crate) fn record_key_at(handle: u64) -> u64 {
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+}
+
 pub(crate) fn remake(handle: u64, by: host::By) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
@@ -306,6 +313,78 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     match heap.host.get() {
         Some(Some(host)) => host.unmake_shown(index, handle, texture),
         _ => false,
+    }
+}
+
+/// Unmakes any shader-visible descriptor slots across all live heaps whose
+/// view table entry has ended (`forget`, because its title `Resource` was
+/// released) since `after` up to `upto`, releasing both alias-pool and
+/// committed texture/buffer references.
+///
+/// Uses the ordered `ENDED` log (`ended_in(after, upto)`) so each sweep is
+/// O(ended) instead of scanning all shader-visible slots. Only falls back to
+/// checking tracked table-entry keys if `ENDED` wrapped.
+pub(crate) fn unmake_ended_views(after: u64, upto: u64) -> usize {
+    let ended = ended_in(after, upto);
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut total = 0;
+    for &(start, _, h) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed in Drop under SHADER_HEAPS write lock).
+        let heap = unsafe { &*(h as *const Heap) };
+        let Some(step) = increment(heap.desc.kind) else {
+            continue;
+        };
+        if let Some(Some(host)) = heap.host.get() {
+            total += host.unmake_ended_views(start, u64::from(step), ended.as_deref());
+        }
+    }
+    total
+}
+
+/// Whether `generation` names a view table entry (a view of a title `Resource`
+/// object, as opposed to an inline constant/placed/mip view).
+pub(super) fn is_table_generation(generation: u32) -> bool {
+    generation >> KIND_SHIFT == 0
+}
+
+/// Returns the slot indices and keys from `candidates` (`(slot_index, table_index, generation)`)
+/// whose view table entry has ended (`VIEWS` generation mismatch).
+pub(super) fn filter_ended_entries(candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    filter_ended_in_list(&views.list, candidates)
+}
+
+fn filter_ended_in_list(list: &[(View, u32)], candidates: &[(u32, u32, u32)]) -> Vec<(u32, u64)> {
+    let mut ended = Vec::new();
+    for &(slot, i, generation) in candidates {
+        let alive = list
+            .get(i as usize)
+            .is_some_and(|(_, current)| *current == generation);
+        if !alive {
+            let key = (u64::from(generation) << 32) | u64::from(i);
+            ended.push((slot, key));
+        }
+    }
+    ended
+}
+
+#[cfg(test)]
+mod ended_sweep_tests {
+    use super::{KIND_SHIFT, View, filter_ended_in_list, is_table_generation};
+
+    #[test]
+    fn filter_ended_entries_detects_generation_mismatch_and_skips_inline_kinds() {
+        assert!(is_table_generation(1));
+        assert!(!is_table_generation(1 << KIND_SHIFT));
+
+        let dummy_list = vec![(View::Constant(0x1000, 64), 3u32)];
+        let candidates = [
+            (10, 0, 3), // still alive (gen 3 == 3)
+            (11, 0, 2), // ended (gen 2 != 3)
+            (12, 5, 1), // out of bounds -> ended
+        ];
+        let ended = filter_ended_in_list(&dummy_list, &candidates);
+        assert_eq!(ended, vec![(11, (2u64 << 32) | 0), (12, (1u64 << 32) | 5)]);
     }
 }
 
@@ -1065,8 +1144,35 @@ impl View {
 /// view's write if the statement stands (`host::HostHeap::mirror_by`), at
 /// the statement if slots wait (`crate::texevents` `feed`). With no
 /// statement its slots stay null, which read the zeros its copy would hold.
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Waiting>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The slots waiting for one texture's host copy, and the frame the first
+/// of them began to wait (the 5 s stand-in line counts the long waits).
+#[derive(Default)]
+struct Waiting {
+    since: u64,
+    slots: Vec<u64>,
+}
+
+/// Diagnostic, for the 5 s line: the slots waiting for a host copy for more
+/// than `frames` frames, and the oldest texture: (object, first frame).
+pub(crate) fn waits_overdue(frames: u64) -> (usize, Option<(usize, u64)>) {
+    let now = crate::frame::current();
+    let waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut count = 0;
+    let mut oldest: Option<(usize, u64)> = None;
+    for (&object, w) in waiting.iter() {
+        if w.slots.is_empty() || now.saturating_sub(w.since) <= frames {
+            continue;
+        }
+        count += w.slots.len();
+        if oldest.is_none_or(|(_, since)| w.since < since) {
+            oldest = Some((object, w.since));
+        }
+    }
+    (count, oldest)
+}
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -1091,7 +1197,7 @@ pub(crate) fn stated_late(resource: usize) {
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
 pub(crate) fn waits(resource: usize) -> bool {
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get(&resource).is_some_and(|slots| !slots.is_empty())
+    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get(&resource).is_some_and(|w| !w.slots.is_empty())
 }
 
 /// Diagnostics, since the start: what the title's statements made.
@@ -1145,11 +1251,11 @@ fn wait_for(resource: usize, handle: u64) {
     const MOST: usize = 64;
     let many = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
-            slots.push(handle);
+        let waits = waiting.entry(resource).or_insert_with(|| Waiting { since: crate::frame::current(), slots: Vec::new() });
+        if !waits.slots.contains(&handle) {
+            waits.slots.push(handle);
         }
-        slots.len() > MOST
+        waits.slots.len() > MOST
     };
     if many {
         // Makes it, and notes it made.
@@ -1165,11 +1271,22 @@ fn wait_for(resource: usize, handle: u64) {
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    // The untold textures whose title memory changed, filled again ahead of this submission's
+    // lists (once a frame; nothing when none is bound).
+    crate::texevents::refill_untold();
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
     let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in stated {
-        crate::resource::host_copy_stated(resource as This);
+        // A texture the title fills that no event has said written, whose
+        // slot found no copy inside a drain: filled once from title memory
+        // with its making, ahead of this submission's lists
+        // (`crate::texevents::object_filled_untold`).
+        if crate::resource::host_copy_stated(resource as This)
+            && let Some(host) = crate::resource::host_copy_made(resource as This)
+        {
+            crate::texevents::object_filled_untold(resource as This, &host);
+        }
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
@@ -1177,7 +1294,7 @@ pub(crate) fn make_waiting() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resource);
-        for handle in handles.into_iter().flatten() {
+        for handle in handles.into_iter().flat_map(|w| w.slots) {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).

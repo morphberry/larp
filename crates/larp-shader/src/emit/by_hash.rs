@@ -58,11 +58,80 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The entries that leave the title's vignette out (the `F10` `vignette` row, `LARP_VIGNETTE`):
+/// in use only while it is left out ([`vignette_kept`]); see the file's comment.
+const NO_VIGNETTE: &[Code] = include!("by_hash/no_vignette.rs");
+
+/// Whether the vignette was asked for (`larp-hle` settings, before the title starts): left
+/// out unless asked.
+static VIGNETTE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// [`VIGNETTE_ASKED`] as the first translation read it, for the whole run.
+static VIGNETTE_KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Keeps the title's vignette (`true`) or leaves it out (`false`, the default). Read once, at
+/// the first program translated or replaced after it ([`vignette_kept`]): a change takes
+/// effect at the next start.
+pub fn ask_vignette(kept: bool) {
+    VIGNETTE_ASKED.store(kept, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`ask_vignette`] was last given (`false` before any call).
+pub fn vignette_asked() -> bool {
+    VIGNETTE_ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether this run keeps the vignette: [`vignette_asked`] as it was at the first call, the same
+/// for the rest of the run, so that every translation and replacement of the run agrees.
+pub fn vignette_kept() -> bool {
+    *VIGNETTE_KEPT.get_or_init(vignette_asked)
+}
+
+/// The entries that leave the title's film grain out, in a translation made inside
+/// [`with_grain_left_out`] only; see the file's comment.
+pub(crate) const NO_GRAIN: &[Code] = include!("by_hash/no_grain.rs");
+
+thread_local! {
+    /// Inside [`with_grain_left_out`] on this thread.
+    static GRAIN_LEFT_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with every translation it makes (and [`rules_for`], the cache key it is kept by) taking
+/// [`NO_GRAIN`]: the grainless twin of a program whose film grain the player leaves out, made
+/// beside its translation (`larp-gpu` `pipeline::Shader::grainless`). Other programs come out
+/// as they do outside.
+pub fn with_grain_left_out<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GRAIN_LEFT_OUT.with(|g| g.set(self.0));
+        }
+    }
+    let _restore = Restore(GRAIN_LEFT_OUT.with(|g| g.replace(true)));
+    f()
+}
+
+/// The tables of replaced code in use: [`CODE`], [`NO_VIGNETTE`] unless the vignette is kept,
+/// and [`NO_GRAIN`] inside [`with_grain_left_out`].
+fn code_tables(vignette_kept: bool) -> impl Iterator<Item = &'static Code> {
+    code_tables_with(vignette_kept, GRAIN_LEFT_OUT.with(std::cell::Cell::get))
+}
+
+fn code_tables_with(vignette_kept: bool, grain_left_out: bool) -> impl Iterator<Item = &'static Code> {
+    let no_vignette: &'static [Code] = if vignette_kept { &[] } else { NO_VIGNETTE };
+    let no_grain: &'static [Code] = if grain_left_out { NO_GRAIN } else { &[] };
+    CODE.iter().chain(no_vignette).chain(no_grain)
+}
+
+/// The rules of [`CODE`] (and [`NO_VIGNETTE`], [`code_tables`]) for a program's GFX10 code as
+/// stored, on this host, in the table's order: a program may have several, each a stretch of
+/// its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+    code_rules_with(code, vignette_kept())
+}
+
+fn code_rules_with(code: &[u8], vignette_kept: bool) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
+    code_tables(vignette_kept)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -70,12 +139,21 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+    replace_code_with(code, vignette_kept());
+}
+
+fn replace_code_with(code: &mut [u8], vignette_kept: bool) {
+    let rules: Vec<&Code> = code_rules_with(code, vignette_kept).collect();
     for rule in rules {
-        let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
-        for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
-            code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-        }
+        write_rule(code, rule);
+    }
+}
+
+/// `rule`'s words over `from..to` of `code`, then `s_nop` up to `to`.
+fn write_rule(code: &mut [u8], rule: &Code) {
+    let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+    for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+        code[at..at + 4].copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -783,6 +861,95 @@ mod tests {
         }
     }
 
+    /// The vignette's entries are in use only while it is left out, and then for each of the
+    /// thirteen composite programs; the default (nothing asked) leaves it out.
+    #[test]
+    fn the_vignette_entries_apply_only_while_it_is_left_out() {
+        let keys = |kept: bool| -> std::collections::BTreeSet<(usize, u64)> {
+            code_tables_with(kept, false).skip(CODE.len()).map(|r| (r.len, r.fnv)).collect()
+        };
+        assert!(keys(true).is_empty(), "outside with_grain_left_out, kept: nothing");
+        assert_eq!(keys(false).len(), 13);
+        assert!(keys(false).contains(&(5888, 0x87a3_6d85_8d6f_0e95)), "PS_Composite");
+        assert!(keys(false).contains(&(1920, 0x4944_f6f2_af4f_0c8e)), "PS_LateComposite");
+        // No entry of the table in use touches one of these programs otherwise.
+        for (len, fnv) in keys(false) {
+            assert!(!CODE.iter().any(|r| r.len == len && r.fnv == fnv), "{len} {fnv:#x} is also in CODE");
+        }
+    }
+
+    /// Each entry swaps one guard word for the path of a strength of 0: the compare becomes
+    /// `s_cmp_eq_u32 0, 0` and the conditional branch the plain one with the same offset.
+    #[test]
+    fn each_vignette_entry_swaps_one_guard_for_the_strength_zero_path() {
+        for r in NO_VIGNETTE {
+            assert_eq!(r.to - r.from, 4, "{:#x}: one word", r.fnv);
+            assert_eq!(r.from % 4, 0);
+            assert!(r.to <= r.len);
+            assert!(r.every_host);
+            match r.words {
+                [0xBF06_8080] => {}
+                [w] => assert_eq!(w & 0xFFFF_0000, 0xBF82_0000, "{:#x}: s_branch", r.fnv),
+                _ => panic!("{:#x}: one word", r.fnv),
+            }
+        }
+    }
+
+    /// Replacing a program's code with the vignette left out writes the entry's word where the
+    /// guard was and nothing else; with it kept the code is as stored.
+    #[test]
+    fn the_guard_is_replaced_only_with_the_vignette_left_out() {
+        // A stand-in whose key is that of one entry cannot be made, so the entry is written
+        // by the writer `replace_code_with` uses, on a code of the entry's length.
+        let rule = &NO_VIGNETTE[1];
+        let mut code = vec![0u8; rule.len];
+        code[rule.from..rule.to].copy_from_slice(&0xBF85_0053u32.to_le_bytes());
+        let stored = code.clone();
+        // (A `const` table's entries need not have one address: compared by their fields.)
+        let same = |r: &Code| (r.len, r.fnv, r.from, r.to) == (rule.len, rule.fnv, rule.from, rule.to);
+        assert!(!code_tables(true).any(same), "kept: no entry of the vignette's in use");
+        assert!(code_tables(false).any(same), "left out: in use");
+        write_rule(&mut code, rule);
+        assert_eq!(&code[rule.from..rule.to], &0xBF82_0053u32.to_le_bytes());
+        assert_eq!(code[..rule.from], stored[..rule.from]);
+        assert_eq!(code[rule.to..], stored[rule.to..]);
+        // A code no entry is for is left as stored either way.
+        let mut other = stored.clone();
+        replace_code_with(&mut other, false);
+        replace_code_with(&mut other, true);
+        assert_eq!(other, stored);
+    }
+
+    /// The grain's entries are in use only inside `with_grain_left_out`, for the eight composite
+    /// programs with grain, each the noise term's one word made `v_mov_b32 v0, 0`; outside, as
+    /// after it, the tables are as without them.
+    #[test]
+    fn the_grain_entries_apply_only_inside_with_grain_left_out() {
+        let grain = |on: bool| code_tables_with(true, on).skip(CODE.len()).count();
+        assert_eq!(grain(false), 0);
+        assert_eq!(grain(true), 8);
+        assert!(!GRAIN_LEFT_OUT.with(std::cell::Cell::get));
+        // `code_tables(true)`: the vignette kept, so no entry of its; the grain's eight inside.
+        let inside = with_grain_left_out(|| code_tables(true).count());
+        assert_eq!(inside, CODE.len() + 8);
+        let inside_no_vignette = with_grain_left_out(|| code_tables(false).count());
+        assert_eq!(inside_no_vignette, CODE.len() + NO_VIGNETTE.len() + 8);
+        assert!(!GRAIN_LEFT_OUT.with(std::cell::Cell::get), "restored after");
+        let keys: std::collections::BTreeSet<(usize, u64)> = NO_GRAIN.iter().map(|r| (r.len, r.fnv)).collect();
+        assert_eq!(keys.len(), 8);
+        assert!(!keys.contains(&(5888, 0x87a3_6d85_8d6f_0e95)), "PS_Composite has no grain");
+        for r in NO_GRAIN {
+            assert_eq!((r.to - r.from, r.words), (4, &[0x7E00_0280u32][..]));
+            assert!(r.every_host);
+        }
+        // The word written where `v_add_f32 v0, -0.5, v0` was.
+        let rule = &NO_GRAIN[0];
+        let mut code = vec![0u8; rule.len];
+        code[rule.from..rule.to].copy_from_slice(&0x0600_00F1u32.to_le_bytes());
+        write_rule(&mut code, rule);
+        assert_eq!(&code[rule.from..rule.to], &0x7E00_0280u32.to_le_bytes());
+    }
+
     #[test]
     fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
         let core = crate::sources();
@@ -790,7 +957,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 4);
+        assert_eq!(aux.len(), 5);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1099,5 +1266,34 @@ mod tests {
             }
         }
         rows.clear();
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
+    /// marks. On a 32-lane host three (`d7db57731ada919b`, `b4b0427232707598`,
+    /// `abd7a22106898c66`) take lane pairs first (`Rule::LanePairs` in `WHOLE`), so for them a
+    /// stripped form, and the whole stall guard in it, runs only if lane pairs refuse the
+    /// program.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    #[test]
+    fn every_shadow_program_is_stripped_gone() {
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
+        }
     }
 }

@@ -31,6 +31,8 @@ pub(super) struct Place {
     row: Vec<usize>,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
+    /// Asking whether to quit to the desktop.
+    pub(super) ask_quit: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -59,6 +61,14 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// The weather now (`crate::world`): the game's schedule or a type held.
+    Weather,
+    /// The time of day: an hour to move the clock forward to.
+    Time,
+    /// The clock running or frozen.
+    Clock,
+    /// Quit to the desktop (asked first).
+    Quit,
 }
 
 struct Section {
@@ -77,11 +87,20 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
+            ("look.section.screen_effects", &["vignette", "film_grain", "motion_blur"]),
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart", "*quit"]),
+        ],
+    ),
+    (
+        "look.tab.world",
+        &[
+            ("look.section.world_now", &["*weather", "*time", "*clock"]),
+            ("look.section.world", &["+weather_fix", "+weather_season_sync"]),
+            ("look.section.menu", &["*quit"]),
         ],
     ),
     (
@@ -116,12 +135,30 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
+        "look.tab.dlss5",
+        &[
+            ("look.section.dlss5_core", &["dlss_nr", "dlss_nr_preset", "dlss_nr_style", "dlss_nr_passes", "dlss_nr_split"]),
+            (
+                "look.section.dlss5_appearance",
+                &[
+                    "dlss_nr_intensity",
+                    "dlss_nr_local_tone",
+                    "dlss_nr_local_structure",
+                    "dlss_nr_auto_mask",
+                    "dlss_nr_skin_structure",
+                    "dlss_nr_mask_blend",
+                ],
+            ),
+            ("look.section.dlss5_guides", &["dlss_nr_blend", "dlss_nr_mix", "dlss_nr_depth", "dlss_nr_mvec"]),
+        ],
+    ),
+    (
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
-            ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
+            ("look.section.blur", &["motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
 ];
@@ -187,6 +224,13 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            match k {
+                                "*weather" => return Some(Item::Weather),
+                                "*time" => return Some(Item::Time),
+                                "*clock" => return Some(Item::Clock),
+                                "*quit" => return Some(Item::Quit),
+                                _ => {}
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -248,6 +292,9 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::Weather if crate::world::available() => Some((menu::weather_names().len(), menu::weather_index())),
+        Item::Time if crate::world::available() => Some((24, menu::hour_now().unwrap_or(0) as usize)),
+        Item::Clock if crate::world::available() => Some((2, usize::from(crate::world::frozen()))),
         _ => None,
     }
 }
@@ -285,8 +332,27 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::Weather => {
+            if to != menu::weather_index() {
+                menu::set_weather(to);
+            }
+        }
+        Item::Time => menu::set_hour(to as u32),
+        Item::Clock => {
+            if (to == 1) != crate::world::frozen() {
+                crate::world::ask_freeze(to == 1);
+            }
+        }
+        Item::Restart | Item::Export | Item::Import | Item::Quit => {}
     }
+}
+
+/// Whether the tab shown has a row of the world controls (their read-back
+/// changes are shown as they come).
+pub(super) fn shows_world(s: &State) -> bool {
+    let tabs = tabs(s);
+    tabs.get(s.menu.look.tab.min(tabs.len().saturating_sub(1)))
+        .is_some_and(|t| rows(t).iter().any(|i| matches!(i, Item::Weather | Item::Time | Item::Clock)))
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
@@ -300,6 +366,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
     s.menu.note = None;
+    // Quit to the desktop? Yes or no, nothing else.
+    if s.menu.look.ask_quit {
+        let (asking, quit) = menu::quit_step(true, act);
+        s.menu.look.ask_quit = asking;
+        if quit {
+            menu::quit(s);
+        }
+        return;
+    }
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
@@ -360,6 +435,28 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Import) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::start_import(s));
+                }
+            }
+            Some(Item::Quit) => {
+                s.menu.look.ask_quit = menu::quit_step(false, act).0;
+            }
+            Some(Item::Weather | Item::Time | Item::Clock) if !crate::world::available() => {
+                s.menu.note = Some(t("look.world.needs_fix").to_owned());
+            }
+            Some(Item::Weather) => {
+                let n = menu::weather_names().len();
+                let now = menu::weather_index();
+                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                if to != now {
+                    menu::set_weather(to);
+                }
+            }
+            // Forward only: the hour is picked from the list (A).
+            Some(Item::Time) => {}
+            Some(Item::Clock) => {
+                let to = act & RESET == 0 && !crate::world::frozen();
+                if to != crate::world::frozen() {
+                    crate::world::ask_freeze(to);
                 }
             }
             Some(Item::Restart) => {
@@ -607,6 +704,38 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::Weather => Line::Row {
+                    label: t("look.world.weather.label").to_owned(),
+                    value: menu::weather_value(),
+                    values: menu::weather_names(),
+                    control: Control::Choice,
+                    dim: !crate::world::available(),
+                    pending: false,
+                },
+                Item::Time => Line::Row {
+                    label: t("look.world.time.label").to_owned(),
+                    value: menu::hour_value(),
+                    values: menu::hour_names(),
+                    control: Control::Choice,
+                    dim: !crate::world::available(),
+                    pending: false,
+                },
+                Item::Clock => Line::Row {
+                    label: t("look.world.clock.label").to_owned(),
+                    value: menu::clock_value(),
+                    values: vec![t("look.world.clock.running").to_owned(), t("look.world.clock.frozen").to_owned()],
+                    control: Control::Switch(crate::world::frozen()),
+                    dim: !crate::world::available(),
+                    pending: false,
+                },
+                Item::Quit => Line::Row {
+                    label: t("look.quit.label").to_owned(),
+                    value: t("look.quit.value").to_owned(),
+                    values: vec![t("look.quit.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -723,6 +852,36 @@ fn view(s: &State) -> View {
             Vec::new(),
             Vec::new(),
         ),
+        Some(Item::Quit) => (t("look.quit.label").to_owned(), t("look.quit.about").to_owned(), Vec::new(), Vec::new()),
+        Some(&item @ (Item::Weather | Item::Time | Item::Clock)) => {
+            let (key, kind, options): (&str, crate::world::Kind, Vec<(String, bool)>) = match item {
+                Item::Weather => {
+                    let at = menu::weather_index();
+                    let names = menu::weather_names();
+                    ("weather", crate::world::Kind::Weather, names.into_iter().enumerate().map(|(j, n)| (n, j == at)).collect())
+                }
+                Item::Time => {
+                    let now = menu::hour_now();
+                    let names = menu::hour_names();
+                    ("time", crate::world::Kind::Hour, names.into_iter().enumerate().map(|(j, n)| (n, Some(j as u32) == now)).collect())
+                }
+                _ => {
+                    let f = crate::world::frozen();
+                    (
+                        "clock",
+                        crate::world::Kind::Freeze,
+                        vec![(t("look.world.clock.running").to_owned(), !f), (t("look.world.clock.frozen").to_owned(), f)],
+                    )
+                }
+            };
+            let mut notes = Vec::new();
+            if !crate::world::available() {
+                notes.push(t("look.world.needs_fix").to_owned());
+            } else if let Some(said) = menu::world_status(kind) {
+                notes.push(said);
+            }
+            (t(&format!("look.world.{key}.label")).to_owned(), t(&format!("look.world.{key}.about")).to_owned(), options, notes)
+        }
         Some(Item::KeyboardDriving) => (
             t("controls.keyboard_driving.label").to_owned(),
             t("controls.about.keyboard_driving").to_owned(),
@@ -859,6 +1018,17 @@ fn view(s: &State) -> View {
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
+    // The hours and weather types: the part of the list around the value.
+    let mut options = options;
+    let mut choosing = s.menu.look.choosing;
+    if matches!(list.get(at), Some(Item::Weather | Item::Time)) && options.len() > WORLD_SHOWN {
+        let focus = choosing.or_else(|| options.iter().position(|o| o.1)).unwrap_or(0);
+        let start = focus.saturating_sub(WORLD_SHOWN / 2).min(options.len() - WORLD_SHOWN);
+        options = options[start..start + WORLD_SHOWN].to_vec();
+        choosing = choosing.map(|k| k - start);
+    }
+    let quit = s.menu.look.ask_quit;
+    let ask = |reset: &str, quit_key: &str| upper(t(if quit { quit_key } else { reset }), chinese);
     View {
         chinese,
         title: t("look.title").to_owned(),
@@ -869,11 +1039,11 @@ fn view(s: &State) -> View {
         help_title: upper(&help_title, chinese),
         help_text,
         options,
-        choosing: s.menu.look.choosing,
+        choosing,
         notes,
         foot_note,
         pad: s.menu.look.pad,
-        ask_reset: s.menu.look.ask_reset,
+        ask_reset: s.menu.look.ask_reset || quit,
         see: menu::see(s),
         text: text_size(s).2,
         words: Words {
@@ -885,13 +1055,16 @@ fn view(s: &State) -> View {
                 (upper(t("look.foot.select"), chinese), 'A'),
                 (upper(t("look.foot.back"), chinese), 'B'),
             ],
-            reset_title: upper(t("look.reset.title"), chinese),
-            reset_text: t("look.reset.text").to_owned(),
-            yes: upper(t("look.reset.yes"), chinese),
-            no: upper(t("look.reset.no"), chinese),
+            reset_title: ask("look.reset.title", "look.quit.title"),
+            reset_text: t(if quit { "look.quit.text" } else { "look.reset.text" }).to_owned(),
+            yes: ask("look.reset.yes", "look.quit.yes"),
+            no: ask("look.reset.no", "look.quit.no"),
         },
     }
 }
+
+/// Hours or weather types shown at once on the right.
+const WORLD_SHOWN: usize = 14;
 
 fn opt_of<'a>(s: &'a State, key: &str) -> Option<&'a super::Opt> {
     s.opts.iter().find(|o| o.def.key == key)
@@ -1762,6 +1935,21 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    /// The World tab: weather, time and clock first, the two start options,
+    /// then Quit; Quit is also in the Display tab's Menu section.
+    #[test]
+    fn world_tab_has_the_controls_and_quit() {
+        let world = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.world").expect("world tab");
+        let keys: Vec<&str> = world.1.iter().flat_map(|(_, items)| items.iter().copied()).collect();
+        assert_eq!(keys, ["*weather", "*time", "*clock", "+weather_fix", "+weather_season_sync", "*quit"]);
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        assert!(display.1.iter().any(|(_, items)| items.ends_with(&["*restart", "*quit"])));
+        // The start options are in one tab only.
+        let starts = LAYOUT.iter().flat_map(|(_, s)| s.iter()).flat_map(|(_, i)| i.iter()).filter(|k| **k == "+weather_fix").count();
+        assert_eq!(starts, 1);
+        assert_eq!(LAYOUT[1].0, "look.tab.world", "one tab press from the first");
     }
 
     fn sample(ask_reset: bool) -> View {

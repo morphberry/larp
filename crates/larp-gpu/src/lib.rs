@@ -29,7 +29,12 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod d3dtags;
+mod diag;
 mod hostmem;
+pub mod memtags;
+/// `LARP_DIAG_MEM=1`: who reserves, commits and maps the big memory, and how much of it is touched.
+pub mod memsites;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
@@ -45,14 +50,18 @@ mod bufobj;
 pub mod slotfree;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
+mod drops;
+mod standin;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod dlssnr;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
+pub mod grain;
 pub mod mfg;
 pub mod slfg;
 pub mod ffx;
@@ -75,6 +84,7 @@ pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
+mod prime;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;

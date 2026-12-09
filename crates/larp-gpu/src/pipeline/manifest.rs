@@ -47,8 +47,9 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+/// runtime knobs, logging, this switch itself and DLSS 5 Neural Rendering
+/// (a pass after the title's frame, on pipelines of its own, live-toggled).
+const RUNTIME_ONLY: [&str; 18] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,9 +65,13 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_DLSS_NR",
+    "LARP_DLSS_NR_PATH",
+    "LARP_PSO_PRECOMPILE",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do those with these prefixes (`LARP_MEM_`: what the runtime
+/// commits, `crate::wcdemand` and the pipelines it keeps resident).
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_MEM_"];
 
 /// `LARP_WARM_MANIFEST`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,7 +450,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host's float lowering mode
+/// (`host_uses_wave32`), whether the host is NVIDIA's (`host_nvidia`), the host's float lowering mode
 /// (`host_float_bits`), every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
@@ -468,6 +473,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
@@ -618,8 +624,9 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
-            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_PSO_PRECOMPILE", "larp_log", "PATH", "LARPX",
+            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs", "LARP_DLSS_NR",
+            "LARP_DLSS_NR_PATH",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

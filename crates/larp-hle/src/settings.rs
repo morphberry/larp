@@ -308,11 +308,58 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FilmGrain => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" => Some(0.0),
+            "1" | "cutscenes" | "cutscenes only" => Some(1.0),
+            "2" | "on" => Some(2.0),
+            _ => None,
+        },
+        Target::NvapiCvv | Target::Vignette | Target::DlssNr | Target::DlssNrAutoMask => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::DlssNrPreset => larp_gpu::dlssnr::config::Preset::parse(&text).map(|p| p as u32 as f64),
+        Target::DlssNrStyle => larp_gpu::dlssnr::config::Style::parse(&text).map(|s| s as u32 as f64),
+        Target::DlssNrIntensity | Target::DlssNrLocalTone | Target::DlssNrLocalStructure => {
+            let trimmed = text.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| (v / 100.0).clamp(0.0, 2.0))
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| v.clamp(0.0, 2.0))
+            }
+        }
+        Target::DlssNrMix => {
+            let trimmed = text.trim();
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0))
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| v.clamp(0.0, 1.0))
+            }
+        }
+        Target::DlssNrSplit => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("off") {
+                Some(0.0)
+            } else if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| (v / 100.0).clamp(0.0, 1.0))
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| v.clamp(0.0, 1.0))
+            }
+        }
+        Target::DlssNrSkinStructure => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("follow") || trimmed.eq_ignore_ascii_case("auto") {
+                Some(-1.0)
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| if v < 0.0 { -1.0 } else { v.clamp(0.0, 1.0) })
+            }
+        }
+        Target::DlssNrMaskBlend => larp_gpu::dlssnr::config::MaskBlend::parse(&text).map(|m| m as u32 as f64),
+        Target::DlssNrPasses => text.trim().trim_end_matches('x').parse::<u32>().ok().map(|n| n.clamp(1, 2) as f64),
+        Target::DlssNrBlend => larp_gpu::dlssnr::config::BlendMode::parse(&text).map(|m| m as u32 as f64),
+        Target::DlssNrDepth => larp_gpu::dlssnr::config::DepthMode::parse(&text).map(|m| m as u32 as f64),
+        Target::DlssNrMvec => larp_gpu::dlssnr::config::MvecMode::parse(&text).map(|m| m as u32 as f64),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -333,10 +380,27 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// Whether the `vignette` option's value keeps the title's vignette: only
+/// `on`; left at default (`None`) or `off`, it is left out.
+fn vignette_kept(value: Option<f64>) -> bool {
+    value.is_some_and(|v| v >= 0.5)
+}
+
+/// The film grain row's value as `larp_gpu::grain` takes it: left at default
+/// (`None`), cutscenes only.
+fn film_grain_mode(value: Option<f64>) -> u8 {
+    match value {
+        Some(v) if v < 0.5 => larp_gpu::grain::OFF,
+        Some(v) if v >= 1.5 => larp_gpu::grain::ON,
+        _ => larp_gpu::grain::CUTSCENES,
+    }
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
+    let nr = larp_gpu::dlssnr::config::Config::default();
     match target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
@@ -356,6 +420,30 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::Vignette => larp_gpu::shader_replace::ask_vignette(vignette_kept(value)),
+        Target::FilmGrain => larp_gpu::grain::ask(film_grain_mode(value)),
+        Target::DlssNr => larp_gpu::dlssnr::ask_enabled(value.is_some_and(|v| v >= 0.5)),
+        // Left at default (`None`), each takes the runtime's own default
+        // (`dlssnr::config::Config::default`), the one source the menu's
+        // "default (...)" text is checked against (`tests`).
+        Target::DlssNrPreset => larp_gpu::dlssnr::ask_preset(value.map_or(nr.preset as u32, |v| v as u32)),
+        Target::DlssNrStyle => larp_gpu::dlssnr::ask_style(value.map_or(nr.style as u32, |v| v as u32)),
+        Target::DlssNrIntensity => larp_gpu::dlssnr::ask_intensity(value.unwrap_or(f64::from(nr.intensity))),
+        Target::DlssNrLocalTone => larp_gpu::dlssnr::ask_local_tone(value.unwrap_or(f64::from(nr.local_tone))),
+        Target::DlssNrLocalStructure => {
+            larp_gpu::dlssnr::ask_local_structure(value.unwrap_or(f64::from(nr.local_structure)))
+        }
+        Target::DlssNrAutoMask => larp_gpu::dlssnr::ask_auto_mask(value.map_or(nr.auto_mask, |v| v >= 0.5)),
+        Target::DlssNrSkinStructure => {
+            larp_gpu::dlssnr::ask_skin_structure(value.unwrap_or(f64::from(nr.skin_structure)))
+        }
+        Target::DlssNrMaskBlend => larp_gpu::dlssnr::ask_mask_blend(value.map_or(nr.mask_blend as u32, |v| v as u32)),
+        Target::DlssNrPasses => larp_gpu::dlssnr::ask_passes(value.map_or(nr.passes, |v| v as u32)),
+        Target::DlssNrBlend => larp_gpu::dlssnr::ask_blend_mode(value.map_or(nr.blend_mode as u32, |v| v as u32)),
+        Target::DlssNrMix => larp_gpu::dlssnr::ask_mix_amount(value.unwrap_or(f64::from(nr.mix_amount))),
+        Target::DlssNrDepth => larp_gpu::dlssnr::ask_depth_mode(value.map_or(nr.depth_mode as u32, |v| v as u32)),
+        Target::DlssNrMvec => larp_gpu::dlssnr::ask_mvec_mode(value.map_or(nr.mvec_mode as u32, |v| v as u32)),
+        Target::DlssNrSplit => larp_gpu::dlssnr::ask_compare_split(value.unwrap_or(f64::from(nr.compare_split))),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -409,6 +497,23 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::Vignette => larp_gpu::shader_replace::vignette_status(),
+        Target::FilmGrain => larp_gpu::grain::status(),
+        Target::DlssNr
+        | Target::DlssNrPreset
+        | Target::DlssNrStyle
+        | Target::DlssNrIntensity
+        | Target::DlssNrLocalTone
+        | Target::DlssNrLocalStructure
+        | Target::DlssNrAutoMask
+        | Target::DlssNrSkinStructure
+        | Target::DlssNrMaskBlend
+        | Target::DlssNrPasses
+        | Target::DlssNrBlend
+        | Target::DlssNrMix
+        | Target::DlssNrDepth
+        | Target::DlssNrMvec
+        | Target::DlssNrSplit => larp_gpu::dlssnr::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -727,6 +832,8 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    // Register hot-reloadable `dlss5.ini` beside `settings.ini` after `settings.ini` values are applied.
+    larp_gpu::dlssnr::set_settings_path(&path);
     *state() = Some(State {
         path,
         file,
@@ -982,6 +1089,23 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::DlssNr
+            | Target::DlssNrPreset
+            | Target::DlssNrStyle
+            | Target::DlssNrIntensity
+            | Target::DlssNrLocalTone
+            | Target::DlssNrLocalStructure
+            | Target::DlssNrAutoMask
+            | Target::DlssNrSkinStructure
+            | Target::DlssNrMaskBlend
+            | Target::DlssNrPasses
+            | Target::DlssNrBlend
+            | Target::DlssNrMix
+            | Target::DlssNrDepth
+            | Target::DlssNrMvec
+            | Target::DlssNrSplit
             | Target::Language => None,
         }
     }
@@ -1028,6 +1152,23 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
+            | Target::FilmGrain
+            | Target::DlssNr
+            | Target::DlssNrPreset
+            | Target::DlssNrStyle
+            | Target::DlssNrIntensity
+            | Target::DlssNrLocalTone
+            | Target::DlssNrLocalStructure
+            | Target::DlssNrAutoMask
+            | Target::DlssNrSkinStructure
+            | Target::DlssNrMaskBlend
+            | Target::DlssNrPasses
+            | Target::DlssNrBlend
+            | Target::DlssNrMix
+            | Target::DlssNrDepth
+            | Target::DlssNrMvec
+            | Target::DlssNrSplit
             | Target::Language => {}
         }
     }
@@ -1224,6 +1365,129 @@ mod tests {
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
         parse, put, state,
     };
+
+    /// The runtime's own default of one of the DLSS 5 options, as the
+    /// number its menu choice stores.
+    fn nr_runtime_default(target: Target) -> Option<f64> {
+        let d = larp_gpu::dlssnr::config::Config::default();
+        Some(match target {
+            Target::DlssNr => f64::from(u8::from(d.enabled)),
+            Target::DlssNrPreset => f64::from(d.preset as u32),
+            Target::DlssNrStyle => f64::from(d.style as u32),
+            Target::DlssNrIntensity => f64::from(d.intensity),
+            Target::DlssNrLocalTone => f64::from(d.local_tone),
+            Target::DlssNrLocalStructure => f64::from(d.local_structure),
+            Target::DlssNrAutoMask => f64::from(u8::from(d.auto_mask)),
+            Target::DlssNrSkinStructure => f64::from(d.skin_structure),
+            Target::DlssNrMaskBlend => f64::from(d.mask_blend as u32),
+            Target::DlssNrPasses => f64::from(d.passes),
+            Target::DlssNrBlend => f64::from(d.blend_mode as u32),
+            Target::DlssNrMix => f64::from(d.mix_amount),
+            Target::DlssNrDepth => f64::from(d.depth_mode as u32),
+            Target::DlssNrMvec => f64::from(d.mvec_mode as u32),
+            Target::DlssNrSplit => f64::from(d.compare_split),
+            _ => return None,
+        })
+    }
+
+    /// The F10 menu shows "default (x)" for a DLSS 5 option left at
+    /// default: x must be what NR runs with (it said local tone 0.5,
+    /// style standard and blend direct while NR ran 0.0, natural and mix).
+    #[test]
+    fn each_dlss5_menu_default_is_what_nr_runs_with() {
+        let mut seen = 0;
+        for s in SETTINGS {
+            let Some(runtime) = nr_runtime_default(s.target) else { continue };
+            seen += 1;
+            let shown = s.target.layer_default().expect("a layer option has a default text");
+            let choice = s
+                .choices
+                .iter()
+                .find(|c| c.text == shown)
+                .unwrap_or_else(|| panic!("{}: default text {shown:?} is none of its choices", s.key));
+            assert!(
+                (choice.value - runtime).abs() < 1e-4,
+                "{}: the menu says default {shown:?} ({}), NR runs {runtime}",
+                s.key,
+                choice.value
+            );
+        }
+        assert_eq!(seen, 15, "every DLSS 5 option is checked");
+    }
+
+    /// A value from settings.ini or the menu reaches what NR runs with, and
+    /// back at default it is the runtime's default again.
+    #[test]
+    fn a_dlss5_value_reaches_nr_and_default_restores_it() {
+        let d = larp_gpu::dlssnr::config::Config::default();
+        super::ours(Target::DlssNrMix, Some(0.85));
+        super::ours(Target::DlssNrLocalTone, Some(0.2));
+        let now = larp_gpu::dlssnr::current();
+        assert!((now.mix_amount - 0.85).abs() < 1e-6);
+        assert!((now.local_tone - 0.2).abs() < 1e-6);
+        super::ours(Target::DlssNrMix, None);
+        super::ours(Target::DlssNrLocalTone, None);
+        let now = larp_gpu::dlssnr::current();
+        assert!((now.mix_amount - d.mix_amount).abs() < 1e-6);
+        assert!((now.local_tone - d.local_tone).abs() < 1e-6);
+    }
+
+    /// Our build leaves the title's vignette out unless asked: the option
+    /// left at default (no line in settings.ini, no `LARP_VIGNETTE`) is
+    /// "off", and off is what reaches the shaders.
+    #[test]
+    fn the_vignette_is_left_out_by_default() {
+        let s = SETTINGS.iter().find(|s| s.key == "vignette").expect("vignette setting exists");
+        assert_eq!(s.target, Target::Vignette);
+        assert_eq!(s.env, Some("LARP_VIGNETTE"));
+        assert!(matches!(s.when, larp_game::settings::When::Start(_)));
+        assert_eq!(s.target.layer_default(), Some("off"));
+        let off = s.choices.iter().find(|c| c.text == "off").expect("an off choice");
+        assert!(!super::vignette_kept(Some(off.value)));
+        assert!(!super::vignette_kept(None), "left at default: left out");
+        let on = s.choices.iter().find(|c| c.text == "on").expect("an on choice");
+        assert!(super::vignette_kept(Some(on.value)));
+        assert_eq!(parse(s, "default"), Some(None));
+        assert_eq!(parse(s, "off").flatten().map(|i| s.choices[i].value), Some(0.0));
+        assert_eq!(parse(s, "on").flatten().map(|i| s.choices[i].value), Some(1.0));
+    }
+
+    /// A value from settings.ini, the environment or the menu reaches the
+    /// shaders' switch (`larp_shader::emit::ask_vignette`, through
+    /// `larp_gpu::shader_replace`); back at default it is left out again.
+    /// The only test that sets it.
+    #[test]
+    fn a_vignette_value_reaches_the_shaders_switch() {
+        super::ours(Target::Vignette, Some(1.0));
+        assert!(larp_gpu::shader_replace::vignette_asked());
+        super::ours(Target::Vignette, Some(0.0));
+        assert!(!larp_gpu::shader_replace::vignette_asked());
+        super::ours(Target::Vignette, Some(1.0));
+        super::ours(Target::Vignette, None);
+        assert!(!larp_gpu::shader_replace::vignette_asked());
+    }
+
+    /// Film grain left at default is "cutscenes only", in the menu and in
+    /// what reaches `larp_gpu::grain`; each value reaches it, and default
+    /// brings cutscenes only back. The only test that sets it.
+    #[test]
+    fn film_grain_defaults_to_cutscenes_only_and_reaches_the_grain_switch() {
+        let s = SETTINGS.iter().find(|s| s.key == "film_grain").expect("film_grain setting exists");
+        assert_eq!(s.target, Target::FilmGrain);
+        assert_eq!(s.target.layer_default(), Some("cutscenes only"));
+        assert_eq!(s.env, Some("LARP_FILM_GRAIN"));
+        let value = |text: &str| parse(s, text).flatten().map(|i| s.choices[i].value);
+        assert_eq!(value("off"), Some(0.0));
+        assert_eq!(value("cutscenes only"), Some(1.0));
+        assert_eq!(value("on"), Some(2.0));
+        assert_eq!(super::film_grain_mode(None), larp_gpu::grain::CUTSCENES);
+        for (v, mode) in [(0.0, larp_gpu::grain::OFF), (1.0, larp_gpu::grain::CUTSCENES), (2.0, larp_gpu::grain::ON)] {
+            super::ours(Target::FilmGrain, Some(v));
+            assert_eq!(larp_gpu::grain::mode(), mode);
+        }
+        super::ours(Target::FilmGrain, None);
+        assert_eq!(larp_gpu::grain::mode(), larp_gpu::grain::CUTSCENES);
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

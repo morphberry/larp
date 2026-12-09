@@ -282,6 +282,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    crate::memtags::record(crate::memtags::Tag::PagerArena, base, pages as usize * PAGE);
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),

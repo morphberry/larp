@@ -526,14 +526,14 @@ const WC_HEAP: (u32, u64, u32) = (0x2000_3000, 0x283, 0x2404);
 /// store to `count`, so hot queries (`in_wc_heap`, `meets_wc_heap`,
 /// `in_coherent`, `in_committed_heap`) take zero locks and zero atomic RMWs.
 /// Any further ranges spill into `overflow`.
-struct RangeSet<const INLINE: usize> {
+pub(crate) struct RangeSet<const INLINE: usize> {
     count: AtomicUsize,
     slots: [(AtomicUsize, AtomicUsize); INLINE],
     overflow: RwLock<Vec<(usize, usize)>>,
 }
 
 impl<const INLINE: usize> RangeSet<INLINE> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             count: AtomicUsize::new(0),
             slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; INLINE],
@@ -543,7 +543,7 @@ impl<const INLINE: usize> RangeSet<INLINE> {
 
     /// Inserts `[base, base + len)` unless an existing range already covers it.
     /// Returns `true` if a new entry was added.
-    fn add(&self, base: usize, len: usize) -> bool {
+    pub(crate) fn add(&self, base: usize, len: usize) -> bool {
         let end = base.saturating_add(len);
         let mut overflow = self.overflow.write().unwrap_or_else(|e| e.into_inner());
         let count = self.count.load(Relaxed);
@@ -569,10 +569,36 @@ impl<const INLINE: usize> RangeSet<INLINE> {
         true
     }
 
+    /// The range the byte at `at` lies in, `(base, end)`: the first added
+    /// that holds it.
+    pub(crate) fn find(&self, at: usize) -> Option<(usize, usize)> {
+        let count = self.count.load(Acquire);
+        if count == 0 {
+            return None;
+        }
+        let inline = count.min(INLINE);
+        for i in 0..inline {
+            let b = self.slots[i].0.load(Relaxed);
+            let e = self.slots[i].1.load(Relaxed);
+            if b <= at && at < e {
+                return Some((b, e));
+            }
+        }
+        if count <= INLINE {
+            return None;
+        }
+        self.overflow
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|&&(b, e)| b <= at && at < e)
+            .copied()
+    }
+
     /// Whether all of `[at, at + len)` lies inside one range; `len == 0` asks
     /// about the single byte at `at`.
     #[inline]
-    fn contains(&self, at: usize, len: usize) -> bool {
+    pub(crate) fn contains(&self, at: usize, len: usize) -> bool {
         let count = self.count.load(Acquire);
         if count == 0 {
             return false;

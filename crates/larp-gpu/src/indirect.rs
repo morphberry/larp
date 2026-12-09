@@ -69,7 +69,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -144,6 +144,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
+        // The most groups in x asked (word 8) and the records over what the
+        // parts hold (word 7), read back with the 5 s line.
+        if (split) {
+            uint noted;
+            InterlockedMax(budget[8], given.x, noted);
+            if (given.x > SPLIT * 65535u) {
+                InterlockedAdd(budget[7], 1u, noted);
+            }
+        }
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
         if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
@@ -444,7 +453,7 @@ fn validate_layout(
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
 /// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+pub(crate) const SPLIT: u32 = 8;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -454,7 +463,8 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
+/// groups in x and the next the ones after (empty if there are none; 8
+/// parts hold 524,280, past a 4K frame's 259,200). The
 /// console runs 115,200 groups in one dispatch (the title's final
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
@@ -795,6 +805,25 @@ mod clamp_shader_tests {
 
     use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
 
+    /// The groups of part `part` of a record of `x` groups, as the shader
+    /// writes them.
+    fn part_groups(x: u32, part: u32) -> u32 {
+        let before = part * super::PART;
+        if x > before { (x - before).min(super::PART) } else { 0 }
+    }
+
+    #[test]
+    fn parts_cover_a_4k_gather_and_the_most_the_shader_splits() {
+        for x in [1, 65_535, 65_536, 115_200, 259_200, super::SPLIT * super::PART] {
+            let all: u64 = (0..super::SPLIT).map(|p| u64::from(part_groups(x, p))).sum();
+            assert_eq!(all, u64::from(x), "{x} groups");
+        }
+        assert_eq!(super::SPLIT * super::PART, 524_280);
+        assert!(super::SPLIT * super::PART <= 1 << 20, "within the dispatch bound");
+        assert_eq!(u64::from(super::SPLIT) * super::PART_BYTES, 96);
+        assert!(SOURCE.contains("static const uint SPLIT = 8;"));
+    }
+
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
         assert!(SOURCE.contains("InterlockedAdd(budget[6], n, was)"));
@@ -922,7 +951,7 @@ mod clamp_shader_tests {
         let (split_budget, split_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *split_src_p.add(0) = 115_200;
+            *split_src_p.add(0) = 259_200;
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
@@ -1056,12 +1085,23 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 65535 + 49665 = 115200).
-            assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
-            assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
-            assert_eq!(*split_budget_p.add(0), 115_200 * 64);
+            // Verify Case 2 (compute split: 259,200 groups, a 4K frame's
+            // gather, in parts of at most 65,535 and all covered).
+            let mut covered = 0u64;
+            for part in 0..super::SPLIT as usize {
+                let at = part * 3;
+                let x = *split_dst_p.add(at);
+                assert!(x <= super::PART, "part {part} over the part size");
+                assert_eq!((*split_dst_p.add(at + 1), *split_dst_p.add(at + 2)), (1, 1));
+                covered += u64::from(x);
+            }
+            assert_eq!(covered, 259_200, "every group of the record must run");
+            assert_eq!((*split_dst_p.add(0), *split_dst_p.add(9)), (65_535, 62_595));
+            assert_eq!(*split_budget_p.add(0), 259_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
+            assert_eq!(*split_budget_p.add(7), 0, "259,200 is under what the parts hold");
+            assert_eq!(*split_budget_p.add(8), 259_200, "largest x asked");
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));

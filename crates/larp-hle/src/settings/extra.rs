@@ -171,6 +171,8 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("LARP_STRETCH") },
+    Start { key: "weather_fix", store: Store::Menu, values: ON_OFF, first: Some("LARP_WEATHER_FIX") },
+    Start { key: "weather_season_sync", store: Store::Menu, values: ON_OFF, first: Some("LARP_WEATHER_SEASON_SYNC") },
     Start {
         key: "stream_budget",
         store: Store::Menu,
@@ -746,6 +748,18 @@ mod tests {
                 assert!(!seen.contains(v), "{}: {v} twice", o.key);
                 seen.push(v);
             }
+        }
+    }
+
+    /// The weather fixes are on unless turned off, each with its own
+    /// variable.
+    #[test]
+    fn weather_options_default_on_with_their_variables() {
+        for (key, var) in [("weather_fix", "LARP_WEATHER_FIX"), ("weather_season_sync", "LARP_WEATHER_SEASON_SYNC")] {
+            let s = &STARTS[start(key).unwrap_or_else(|| panic!("{key} is a start option"))];
+            assert_eq!(s.store, Store::Menu, "{key}");
+            assert_eq!(s.values.first().map(|v| v.0), Some("1"), "{key} defaults on");
+            assert_eq!(s.first, Some(var), "{key}");
         }
     }
 }

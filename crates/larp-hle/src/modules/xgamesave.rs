@@ -75,6 +75,21 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The process is ending: waits up to `max` for a save being written to
+/// finish, and returns the lock that keeps any other from starting (`None`
+/// if the save still runs at `max`).
+pub(crate) fn quiet_saves(max: std::time::Duration) -> Option<std::sync::MutexGuard<'static, ()>> {
+    let until = std::time::Instant::now() + max;
+    loop {
+        match SAVES.try_lock() {
+            Ok(held) => return Some(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() >= until => return None,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+}
+
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {
@@ -519,6 +534,28 @@ impl Update {
         }
         S_OK
     }
+}
+
+/// Ending waits for a save being written, and no longer than its bound.
+#[cfg(test)]
+#[test]
+fn ending_waits_for_a_save_in_progress() {
+    use std::time::{Duration, Instant};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let _held = saves_lock();
+        tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    rx.recv().unwrap();
+    // Held for 300 ms: a 50 ms bound gives up, a 5 s one waits it out.
+    assert!(quiet_saves(Duration::from_millis(50)).is_none());
+    let t0 = Instant::now();
+    let held = quiet_saves(Duration::from_secs(5));
+    assert!(held.is_some());
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    drop(held);
+    writer.join().unwrap();
 }
 
 #[cfg(test)]

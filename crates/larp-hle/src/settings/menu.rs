@@ -264,10 +264,10 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The first page ends with the world controls, the menu's style (the
+    // way to the new look), the export and import of the settings and Quit.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([WEATHER_ROW, TIME_ROW, CLOCK_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW, QUIT_ROW]);
     }
     list
 }
@@ -277,10 +277,177 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// The world controls (`crate::world`) and Quit to the desktop.
+const WEATHER_ROW: usize = usize::MAX - 3;
+const TIME_ROW: usize = usize::MAX - 4;
+const CLOCK_ROW: usize = usize::MAX - 5;
+const QUIT_ROW: usize = usize::MAX - 6;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= QUIT_ROW
+}
+
+// ------------------------------------------------ world controls and quit
+
+fn text(key: &str) -> String {
+    larp_core::i18n::text(key).to_owned()
+}
+
+/// The quit confirm, both looks: whether it is `asking`, and the actions
+/// pressed; gives whether it still asks and whether to quit now. Nothing
+/// quits on a single press: a first confirm asks, a second quits, back
+/// cancels, anything else keeps asking.
+pub(super) fn quit_step(asking: bool, act: u32) -> (bool, bool) {
+    match (asking, act & CONFIRM != 0, act & BACK != 0) {
+        (false, confirm, _) => (confirm, false),
+        (true, true, _) => (false, true),
+        (true, false, true) => (false, false),
+        (true, false, false) => (true, false),
+    }
+}
+
+/// Quits to the desktop the way the window's close does.
+pub(super) fn quit(s: &mut State) {
+    close(s);
+    tracing::info!("settings menu: quit to desktop");
+    crate::modules::lifecycle::end_title("quit from the F10 menu", Box::new(|| {}));
+}
+
+/// A weather type's name: its number in the title's table and its name
+/// (`#36 Rain`), from [`crate::world::KNOWN_TYPES`].
+fn weather_name(index: u32) -> String {
+    crate::world::label(index)
+}
+
+/// The weather list: the game's schedule first, then the types offered.
+pub(super) fn weather_names() -> Vec<String> {
+    std::iter::once(text("look.world.weather.schedule"))
+        .chain(crate::world::types().into_iter().map(|(i, _)| weather_name(i)))
+        .collect()
+}
+
+/// Where the weather held stands in [`weather_names`] (0: the schedule).
+pub(super) fn weather_index() -> usize {
+    crate::world::held_as().and_then(crate::world::offered_position).map_or(0, |p| p + 1)
+}
+
+/// The weather of [`weather_names`] at `to` asked: the type the menu shows
+/// there, as it is (no variant of it).
+pub(super) fn set_weather(to: usize) {
+    match to.checked_sub(1) {
+        None => crate::world::ask_weather(crate::world::SCHEDULE),
+        Some(k) => crate::world::ask_offered(k),
+    }
+}
+
+pub(super) fn weather_value() -> String {
+    if !crate::world::available() {
+        return text("look.world.needs_fix");
+    }
+    match (crate::world::held_as(), crate::world::now_type()) {
+        (Some(h), _) => larp_core::i18n::format("look.world.weather.held", &[&weather_name(h)]),
+        (None, Some(now)) => larp_core::i18n::format("look.world.weather.schedule_now", &[&weather_name(now)]),
+        (None, None) => text("look.world.weather.schedule"),
+    }
+}
+
+pub(super) fn hour_now() -> Option<u32> {
+    crate::world::clock().map(|(h, _)| h)
+}
+
+/// The hours, `00:00` to `23:00`.
+pub(super) fn hour_names() -> Vec<String> {
+    (0..24).map(|h| format!("{h:02}:00")).collect()
+}
+
+/// The clock moved forward to `hour`; the hour it shows now is not asked
+/// (that would be the same hour tomorrow).
+pub(super) fn set_hour(hour: u32) {
+    if Some(hour) != hour_now() {
+        crate::world::ask_hour(hour);
+    }
+}
+
+/// The hour the clock is in, as "14:00–15:00": the menu shows the hour, not
+/// the minute, so that the clock running does not draw the menu anew every
+/// game minute (`world::publish`).
+pub(super) fn hour_span(h: u32) -> String {
+    format!("{:02}:00–{:02}:00", h % 24, (h + 1) % 24)
+}
+
+pub(super) fn hour_value() -> String {
+    match crate::world::clock() {
+        Some((h, _)) if crate::world::available() => {
+            larp_core::i18n::format("look.world.time.value", &[&hour_span(h)])
+        }
+        _ if !crate::world::available() => text("look.world.needs_fix"),
+        _ => text("look.world.not_in_play"),
+    }
+}
+
+pub(super) fn clock_value() -> String {
+    text(if crate::world::frozen() { "look.world.clock.frozen" } else { "look.world.clock.running" })
+}
+
+/// What came of the last request of a control, or that it waits.
+pub(super) fn world_status(kind: crate::world::Kind) -> Option<String> {
+    use crate::world::Outcome;
+    Some(text(match crate::world::status(kind)? {
+        None if crate::world::in_play() => "look.world.status.applying",
+        None => "look.world.status.waiting",
+        Some(Outcome::Applied) => "look.world.status.applied",
+        // Which condition refused it, if the hook said.
+        Some(Outcome::NotNow) => {
+            crate::world::not_now_why(kind).map_or("look.world.status.not_now", |why| why.key())
+        }
+        Some(Outcome::Failed) => "look.world.status.failed",
+    }))
+}
+
+/// A world row of the classic panel: its share of a press (true if it took it).
+fn act_on_world_row(s: &mut State, o: usize, act: u32) -> bool {
+    if !crate::world::available() {
+        if act & CONFIRM != 0 {
+            s.menu.note = Some(text("look.world.needs_fix"));
+            return true;
+        }
+        return false;
+    }
+    if o == CLOCK_ROW {
+        if act & CONFIRM != 0 {
+            crate::world::ask_freeze(!crate::world::frozen());
+            return true;
+        }
+        return false;
+    }
+    let n = if o == WEATHER_ROW { weather_names().len() } else { 24 };
+    match s.menu.edit {
+        Some(e) => {
+            if act & (UP | LEFT) != 0 {
+                s.menu.edit = Some((e + n - 1) % n);
+            } else if act & (DOWN | RIGHT) != 0 {
+                s.menu.edit = Some((e + 1) % n);
+            } else if act & CONFIRM != 0 {
+                s.menu.edit = None;
+                if o == WEATHER_ROW {
+                    if e != weather_index() {
+                        set_weather(e);
+                    }
+                } else {
+                    set_hour(e as u32);
+                }
+            } else if act & BACK != 0 {
+                s.menu.edit = None;
+            }
+            true
+        }
+        None if act & CONFIRM != 0 => {
+            s.menu.edit = Some(if o == WEATHER_ROW { weather_index() } else { hour_now().unwrap_or(0) as usize });
+            true
+        }
+        None => false,
+    }
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -532,6 +699,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else if crate::world::take_dirty()
+        && if classic(s) { s.menu.page == TAB_PICTURE } else { super::look::shows_world(s) }
+    {
+        // The world controls' read-back (the clock, a result) as it comes.
+        show(s);
     }
     true
 }
@@ -539,6 +711,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.look.ask_quit = false;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -580,7 +753,22 @@ fn act_on(s: &mut State, act: u32) {
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
+    let quit_note = text("look.quit.again");
+    let asking_quit = s.menu.note.as_deref() == Some(quit_note.as_str());
     s.menu.note = None;
+    // Quit to the desktop? A quits, B cancels, nothing else is taken meanwhile.
+    if asking_quit || (o == QUIT_ROW && act & CONFIRM != 0) {
+        let (asking, quit_now) = quit_step(asking_quit, act);
+        if quit_now {
+            quit(s);
+        } else if asking {
+            s.menu.note = Some(quit_note);
+        }
+        return;
+    }
+    if matches!(o, WEATHER_ROW | TIME_ROW | CLOCK_ROW) && act_on_world_row(s, o, act) {
+        return;
+    }
     if o == STYLE_ROW && act & CONFIRM != 0 {
         switch_style(s);
         return;
@@ -1270,19 +1458,33 @@ fn show_classic(s: &State) {
         let selected = top + slot == at;
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
-            let (label, value, when) = match o {
-                STYLE_ROW => ("look.menu_style.label", "look.menu_style.classic", "menu.when.now"),
-                EXPORT_ROW => ("look.share.export.label", "look.share.export.value", "menu.when.now"),
-                _ => ("look.share.import.label", "look.share.import.value", "menu.when.now"),
+            let editing = s.menu.edit.filter(|_| selected);
+            let (label, value) = match o {
+                STYLE_ROW => (text("look.menu_style.label"), text("look.menu_style.classic")),
+                EXPORT_ROW => (text("look.share.export.label"), text("look.share.export.value")),
+                IMPORT_ROW => (text("look.share.import.label"), text("look.share.import.value")),
+                WEATHER_ROW => (
+                    text("look.world.weather.label"),
+                    match editing {
+                        Some(e) => format!("< {} >", weather_names().get(e).cloned().unwrap_or_default()),
+                        None => weather_value(),
+                    },
+                ),
+                TIME_ROW => (
+                    text("look.world.time.label"),
+                    match editing {
+                        Some(e) => format!("< {:02}:00 >", e),
+                        None => hour_value(),
+                    },
+                ),
+                CLOCK_ROW => (text("look.world.clock.label"), clock_value()),
+                _ => (text("look.quit.label"), text("look.quit.value")),
             };
-            rows.push(row(
-                if selected { Band::Selected } else { Band::Plain },
-                vec![
-                    span(LABEL_AT, larp_core::i18n::text(label), tone),
-                    span(VALUE_AT, larp_core::i18n::text(value), Tone::Value),
-                    span(WHEN_AT, larp_core::i18n::text(when), Tone::Now),
-                ],
-            ));
+            let mut spans = vec![span(LABEL_AT, label, tone), span(VALUE_AT, value, Tone::Value)];
+            if !spans.iter().any(|sp| larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT && sp.column == VALUE_AT) {
+                spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now));
+            }
+            rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
             continue;
         }
         let opt = &s.opts[o];
@@ -1332,7 +1534,11 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
-        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, Some(IMPORT_ROW)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, Some(WEATHER_ROW)) => wrap(larp_core::i18n::text("look.world.weather.about"), (COLUMNS - 2) as usize),
+        (None, Some(TIME_ROW)) => wrap(larp_core::i18n::text("look.world.time.about"), (COLUMNS - 2) as usize),
+        (None, Some(CLOCK_ROW)) => wrap(larp_core::i18n::text("look.world.clock.about"), (COLUMNS - 2) as usize),
+        (None, Some(_)) => wrap(larp_core::i18n::text("look.quit.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
@@ -1368,7 +1574,13 @@ fn show_classic(s: &State) {
     for line in effect.into_iter().take(EFFECT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
     }
-    let line = s.menu.note.clone().unwrap_or(state_line);
+    let world_line = match special_row {
+        Some(WEATHER_ROW) => world_status(crate::world::Kind::Weather),
+        Some(TIME_ROW) => world_status(crate::world::Kind::Hour),
+        Some(CLOCK_ROW) => world_status(crate::world::Kind::Freeze),
+        _ => None,
+    };
+    let line = s.menu.note.clone().or(world_line).unwrap_or(state_line);
     rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
     if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
         let last = rows.len() - 1;
@@ -1495,6 +1707,56 @@ mod swallow_tests {
         let sw = Swallow::start(TOGGLE, 0, &[0x79], t0);
         assert!(sw.active(TOGGLE, 0, &[0x79], t0 + Duration::from_secs(1)));
         assert!(!sw.active(TOGGLE, 0, &[0x79], t0 + SWALLOW_MAX));
+    }
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+
+    /// Nothing quits on a single press; a second confirm quits; back
+    /// cancels; anything else keeps asking.
+    #[test]
+    fn quit_needs_a_confirm_and_back_cancels() {
+        for act in [CONFIRM, BACK, UP, DOWN, LEFT, RIGHT, RESET, RESET_ALL, NEXT_PAGE, TOGGLE] {
+            assert!(!quit_step(false, act).1, "a single press quits: {act:#x}");
+        }
+        assert_eq!(quit_step(false, CONFIRM), (true, false), "the first confirm asks");
+        assert_eq!(quit_step(false, DOWN), (false, false));
+        assert_eq!(quit_step(true, CONFIRM), (false, true), "the second quits");
+        assert_eq!(quit_step(true, BACK), (false, false), "back cancels");
+        assert_eq!(quit_step(true, DOWN), (true, false), "anything else keeps asking");
+        // Two presses: ask, then quit; ask, back, confirm: asks again.
+        let (a, q) = quit_step(false, CONFIRM);
+        assert_eq!(quit_step(a, CONFIRM), (false, true));
+        assert!(!q);
+        let (a, _) = quit_step(false, CONFIRM);
+        let (a, q) = quit_step(a, BACK);
+        assert!(!q);
+        assert_eq!(quit_step(a, CONFIRM), (true, false));
+    }
+
+    #[test]
+    fn the_classic_panel_has_the_world_rows_and_quit_last() {
+        let s = super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let list = on_page(&s, TAB_PICTURE);
+        assert_eq!(list, [WEATHER_ROW, TIME_ROW, CLOCK_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW, QUIT_ROW]);
+        assert!(list.iter().all(|&o| special(o)));
+        assert!(!special(QUIT_ROW - 1));
+        assert_eq!(hour_names().len(), 24);
+        assert_eq!(hour_names()[6], "06:00");
+        // The Time row shows the hour the clock is in, not the minute.
+        assert_eq!(hour_span(14), "14:00–15:00");
+        assert_eq!(hour_span(23), "23:00–00:00");
+        assert_eq!(hour_span(0), "00:00–01:00");
     }
 }
 

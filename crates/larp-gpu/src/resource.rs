@@ -112,6 +112,11 @@ impl ResourceDesc {
         unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() }.brief()
     }
 
+    /// Format, width and height, for a log line.
+    pub(crate) fn shape(&self) -> (u32, u64, u32) {
+        (self.format, self.width, self.height)
+    }
+
     /// The bind flags (target 0x1, depth 0x2, unordered access 0x4).
     pub(crate) fn flags(&self) -> u32 {
         self.flags
@@ -1616,6 +1621,17 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// Whether texture `this`'s host copy takes its contents from the title's
+/// events or locks ([`Hosted::evented`], [`Hosted::locked`]): the test
+/// `hosted` fills a copy it makes by.
+pub(crate) fn fed_by_events(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    !this.is_null() && {
+        let h = &resource(this).host;
+        h.evented.load(Relaxed) || h.locked.load(Relaxed)
+    }
+}
+
 /// The title wrote texture `this`, one the host writes or wrote, by a lock:
 /// its lock writes are its content events from now on ([`Hosted::locked`]).
 /// Whether this is the first.
@@ -2102,6 +2118,22 @@ impl HostTexture {
         if layouts.each.iter().all(|&l| l == layout) {
             layouts.all = layout;
             layouts.each.clear();
+        }
+    }
+
+    /// The layout of flattened subresource `subresource` after the lists
+    /// submitted so far, or `None` if out of range for `self.shape`.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() {
+            Some(layouts.all)
+        } else {
+            layouts.each.get(subresource as usize).copied()
         }
     }
 

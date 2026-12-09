@@ -652,7 +652,13 @@ void frag_main()
     uint _2334;
     uint _2335;
     uint _2336;
+    // LARP_NO_VIGNETTE (the `no-vignette/` build, `crates/larp-shader/src/emit/by_hash/no_vignette.rs`):
+    // the path of a strength of 0 at 0x8f0, the falloff tint left out.
+#ifdef LARP_NO_VIGNETTE
+    if (true)
+#else
     if (asuint(_2185) == 0u)
+#endif
     {
         _2334 = asuint(_1397);
         _2335 = asuint(_1402);
@@ -1104,7 +1110,12 @@ void frag_main()
     uint _3690;
     uint _3691;
     uint _3692;
+    // LARP_NO_VIGNETTE: the path of a strength of 0 at 0x1208, the radial term left out.
+#ifdef LARP_NO_VIGNETTE
+    if (true)
+#else
     if (asuint(_3449) == 0u)
+#endif
     {
         _3690 = _3412;
         _3691 = _3413;

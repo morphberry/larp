@@ -97,6 +97,14 @@ fn install() {
             if code != EXCEPTION_ACCESS_VIOLATION as NTSTATUS && code != EXCEPTION_IN_PAGE_ERROR as NTSTATUS {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
+            // Memory committed at its first touch (`crate::wcdemand`):
+            // committed now, the copy runs on.
+            if code == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                && r.NumberParameters >= 2
+                && crate::wcdemand::take_fault(r.ExceptionInformation[0], r.ExceptionInformation[1])
+            {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             let context = &mut *(*info).ContextRecord;
             if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
                 return EXCEPTION_CONTINUE_SEARCH;

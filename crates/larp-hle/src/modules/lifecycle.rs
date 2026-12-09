@@ -457,7 +457,16 @@ pub fn wait_for_previous() {
     }
 }
 
+/// How long ending waits for a save being written.
+const SAVE_WAIT: Duration = Duration::from_secs(5);
+
 fn end() {
+    // A save being written finishes first (its commit is atomic either way);
+    // the lock is held to the end, so no other starts.
+    let saves = super::xgamesave::quiet_saves(SAVE_WAIT);
+    if saves.is_none() {
+        tracing::warn!("title: a save was still being written after {} s; ending anyway", SAVE_WAIT.as_secs());
+    }
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.

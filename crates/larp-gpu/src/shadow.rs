@@ -1723,6 +1723,7 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    tracing::info!("  {}", crate::mips::transient_line());
 }
 
 /// For the memory line: host copies alive and their bytes, of them the

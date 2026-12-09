@@ -23,12 +23,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -1221,13 +1220,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
+            let mut data = Scratch::take(PLAIN, size);
             read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
+                if let Some(data) = &bytes { out.copy_from_slice(&data[..]); }
                 else { read_into(request, out)?; }
                 Ok(size)
             })
@@ -1296,15 +1295,208 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::take(INFLATED, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(Source::Read(packed));
     }
     Ok(source)
+}
+
+/// A compressed request's bytes as a stage takes them: the title's memory
+/// (a memory source), or one of this worker's buffers ([`Scratch`]).
+enum Source {
+    Title(&'static [u8]),
+    Read(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Title(bytes) => bytes,
+            Source::Read(scratch) => scratch,
+        }
+    }
+}
+
+/// The buffers of a worker's requests: the bytes a request reads from its
+/// file (a plain source's, or a compressed one's) and the zlib stage's
+/// output before BCPack. Each was a fresh zeroed allocation per request,
+/// given back at its end: 1.5 GB of them in the first 30 s in a new area
+/// (924 of the allocator's commits in a test run), the allocator's pages
+/// committed, zeroed and decommitted again as the reads came and went. A
+/// worker keeps one buffer per use, up to [`SCRATCH_KEPT`] bytes each, and
+/// a request takes it and gives it back: its bytes are written whole
+/// before they are read (a read fills them or fails, the zlib stage's are
+/// cut to what it wrote), so a buffer kept is not zeroed again, only what a
+/// longer request adds to it. One of more is made for its request and
+/// freed after it, as before.
+const PLAIN: usize = 0;
+const SOURCE: usize = 1;
+const INFLATED: usize = 2;
+const SCRATCH_KEPT: usize = 4 << 20;
+
+/// Read buffers over [`SCRATCH_KEPT`] and up to [`POOL_MOST`] bytes, shared
+/// by the workers: each request over the worker's own kept size was a fresh
+/// zeroed allocation, committed, filled and decommitted again (1.1 GB a
+/// minute in a house with a screen playing video). A buffer given back goes
+/// to the free list of its size class, and the next request of that class
+/// takes it, from any worker, with no zeroing beyond what a longer request
+/// adds (its bytes are written whole before they are read, as the worker's
+/// own are). The pool holds at most [`POOL_CAP`] bytes: a buffer given back
+/// past that, one of more than [`POOL_MOST`], and one of a size no class
+/// holds are freed as before. Decided once at take and at give back: a
+/// class's list is its own lock, held for a push or a pop; there is no
+/// tracking of buffers beside the lists and the one count of the bytes held.
+struct Pool {
+    classes: [Mutex<Vec<Vec<u8>>>; POOL_CLASSES.len()],
+    held: AtomicUsize,
+    cap: usize,
+}
+
+/// The size classes, in bytes: a request is served from the least class
+/// that holds it.
+const POOL_CLASSES: [usize; 9] =
+    [4 << 20, 6 << 20, 8 << 20, 12 << 20, 16 << 20, 24 << 20, 32 << 20, 48 << 20, 64 << 20];
+const POOL_MOST: usize = 64 << 20;
+const POOL_CAP: usize = 512 << 20;
+
+impl Pool {
+    const fn new(cap: usize) -> Pool {
+        Pool { classes: [const { Mutex::new(Vec::new()) }; POOL_CLASSES.len()], held: AtomicUsize::new(0), cap }
+    }
+
+    /// The least class of at least `len` bytes; none when `len` is over [`POOL_MOST`].
+    fn class_for(len: usize) -> Option<usize> {
+        POOL_CLASSES.iter().position(|&c| c >= len)
+    }
+
+    /// The greatest class a buffer of `capacity` bytes holds whole.
+    fn class_of(capacity: usize) -> Option<usize> {
+        POOL_CLASSES.iter().rposition(|&c| c <= capacity)
+    }
+
+    /// A buffer of at least `len` bytes (the class's size when it is made),
+    /// and whether it came from the pool; `len` over [`POOL_MOST`] is made
+    /// for its request and not pooled.
+    fn take(&self, len: usize) -> (Vec<u8>, bool) {
+        let Some(class) = Pool::class_for(len) else {
+            return (Vec::new(), false);
+        };
+        if let Some(bytes) = self.classes[class].lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            self.held.fetch_sub(bytes.capacity(), Ordering::Relaxed);
+            return (bytes, true);
+        }
+        (Vec::with_capacity(POOL_CLASSES[class]), false)
+    }
+
+    /// Gives `bytes` back: kept if a class holds it and the cap has room,
+    /// else freed. Returns whether it was kept.
+    fn give(&self, bytes: Vec<u8>) -> bool {
+        let capacity = bytes.capacity();
+        let Some(class) = Pool::class_of(capacity).filter(|_| capacity <= POOL_MOST) else {
+            return false;
+        };
+        // The room is claimed first, so two workers giving back at once
+        // cannot both pass the cap.
+        if self.held.fetch_add(capacity, Ordering::Relaxed) + capacity > self.cap {
+            self.held.fetch_sub(capacity, Ordering::Relaxed);
+            return false;
+        }
+        self.classes[class].lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+        true
+    }
+}
+
+static POOL: Pool = Pool::new(POOL_CAP);
+
+/// The bytes the pool holds now, for `larp_gpu::memtags`.
+fn pool_held() -> u64 {
+    POOL.held.load(Ordering::Relaxed) as u64
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<[Vec<u8>; 3]> = const { std::cell::RefCell::new([Vec::new(), Vec::new(), Vec::new()]) };
+}
+
+/// One of this worker's buffers ([`PLAIN`], [`SOURCE`], [`INFLATED`]), of
+/// the length taken, given back to the worker when dropped.
+struct Scratch {
+    bytes: Vec<u8>,
+    slot: usize,
+}
+
+impl Scratch {
+    /// The worker's buffer `slot`, `len` bytes long. Bytes it held from an
+    /// earlier request are left as they are: the caller writes them all
+    /// before it reads them.
+    fn take(slot: usize, len: usize) -> Scratch {
+        // One longer than a kept buffer may be leaves the kept one where it
+        // is: the shared pool's (a request over the pool's greatest class
+        // gets an empty buffer, made for its request and freed after it).
+        let (mut bytes, reused) = if len > SCRATCH_KEPT {
+            static REGISTERED: std::sync::Once = std::sync::Once::new();
+            REGISTERED.call_once(|| larp_gpu::memtags::register_gauge("storage-read-pool-held", pool_held));
+            POOL.take(len)
+        } else {
+            let bytes = SCRATCH
+                .try_with(|s| s.try_borrow_mut().map(|mut s| std::mem::take(&mut s[slot])).unwrap_or_default())
+                .unwrap_or_default();
+            larp_gpu::mips::storage_buffer_kept(bytes.capacity() as u64, 0);
+            let reused = bytes.capacity() >= len;
+            (bytes, reused)
+        };
+        larp_gpu::mips::storage_buffer(len as u64, reused);
+        if bytes.len() < len {
+            bytes.reserve_exact(len - bytes.len());
+            bytes.resize(len, 0);
+        } else {
+            bytes.truncate(len);
+        }
+        Scratch { bytes, slot }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.bytes.truncate(len);
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        if bytes.capacity() > SCRATCH_KEPT {
+            POOL.give(bytes);
+            return;
+        }
+        if bytes.capacity() == 0 {
+            return;
+        }
+        let _ = SCRATCH.try_with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut()
+                && s[self.slot].capacity() < bytes.capacity()
+            {
+                larp_gpu::mips::storage_buffer_kept(s[self.slot].capacity() as u64, bytes.capacity() as u64);
+                s[self.slot] = bytes;
+            }
+        });
+    }
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1395,17 +1587,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Title(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::take(SOURCE, size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Source::Read(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1512,6 +1704,124 @@ pub(crate) fn module() -> HleModule {
         name: "dstorage",
         dlls: &["xcrdapi.dll"],
         exports: vec![hle_export!(DStorageGetFactory)],
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::{PLAIN, SCRATCH_KEPT, Scratch};
+
+    /// A worker's buffer given back is taken again by its next request:
+    /// the same memory, at the length asked, with no fresh allocation.
+    #[test]
+    fn a_workers_buffer_is_taken_again_by_its_next_request() {
+        let mut first = Scratch::take(PLAIN, 1000);
+        first[999] = 7;
+        let at = first.as_ptr();
+        drop(first);
+        let shorter = Scratch::take(PLAIN, 500);
+        assert_eq!(shorter.as_ptr(), at);
+        assert_eq!(shorter.len(), 500);
+        drop(shorter);
+        let longer = Scratch::take(PLAIN, 1000);
+        assert_eq!(longer.len(), 1000);
+    }
+
+    /// One longer than the cap is made for its request and freed after it:
+    /// the worker keeps what it kept before.
+    #[test]
+    fn a_buffer_over_the_cap_is_not_kept() {
+        let small = Scratch::take(PLAIN, 4096);
+        let at = small.as_ptr();
+        drop(small);
+        drop(Scratch::take(PLAIN, SCRATCH_KEPT + 1));
+        let again = Scratch::take(PLAIN, 4096);
+        assert_eq!(again.as_ptr(), at);
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+
+    fn filled(pool: &Pool, len: usize) -> Vec<u8> {
+        let (mut bytes, _) = pool.take(len);
+        bytes.resize(len, 0);
+        bytes
+    }
+
+    /// A buffer given back is the next request's of its class, from any
+    /// thread, and a request is served by the least class that holds it.
+    #[test]
+    fn a_buffer_is_reused_within_its_class() {
+        let pool = Pool::new(512 << 20);
+        let first = filled(&pool, 5 << 20);
+        assert!(first.capacity() >= 6 << 20, "5 MiB is the 6 MiB class");
+        let at = first.as_ptr();
+        assert!(pool.give(first));
+        assert_eq!(pool.held.load(Ordering::Relaxed), 6 << 20);
+        let (again, reused) = pool.take(5_900_000);
+        assert!(reused);
+        assert_eq!(again.as_ptr(), at);
+        assert_eq!(pool.held.load(Ordering::Relaxed), 0);
+        // Another class does not get it.
+        assert!(pool.give(again));
+        let (other, reused) = pool.take(7 << 20);
+        assert!(!reused);
+        assert!(other.capacity() >= 8 << 20);
+        // From another thread.
+        let pool = std::sync::Arc::new(pool);
+        let p = pool.clone();
+        let taken = std::thread::spawn(move || p.take(6 << 20).1).join().unwrap();
+        assert!(taken);
+    }
+
+    /// The pool never holds more than its cap: a buffer given back past it
+    /// is freed (not kept), and the count comes back.
+    #[test]
+    fn the_cap_is_respected() {
+        let pool = Pool::new(20 << 20);
+        let (a, b, c) = (filled(&pool, 8 << 20), filled(&pool, 8 << 20), filled(&pool, 8 << 20));
+        assert!(pool.give(a));
+        assert!(pool.give(b));
+        assert!(!pool.give(c), "a third of 8 MiB is 24 MiB, over 20 MiB");
+        assert_eq!(pool.held.load(Ordering::Relaxed), 16 << 20);
+        // Room again after a take; the held bytes always fit the cap.
+        let (_, reused) = pool.take(8 << 20);
+        assert!(reused);
+        assert_eq!(pool.held.load(Ordering::Relaxed), 8 << 20);
+    }
+
+    /// A request over the greatest class is made for it and not kept, and
+    /// a buffer too small for any class is not kept.
+    #[test]
+    fn oversize_and_undersize_bypass_the_pool() {
+        let pool = Pool::new(512 << 20);
+        let (big, reused) = pool.take(POOL_MOST + 1);
+        assert!(!reused);
+        assert_eq!(big.capacity(), 0, "made for its request by the caller");
+        let huge = vec![0u8; POOL_MOST + 1];
+        assert!(!pool.give(huge));
+        assert!(!pool.give(vec![0u8; 3 << 20]));
+        assert_eq!(pool.held.load(Ordering::Relaxed), 0);
+        assert!(pool.classes.iter().all(|c| c.lock().unwrap().is_empty()));
+    }
+
+    /// Scratch goes through the shared pool above the worker's size: the
+    /// same memory is taken again, at the length asked.
+    #[test]
+    fn a_scratch_over_the_workers_size_is_pooled_and_one_over_the_pool_is_not() {
+        let big = Scratch::take(PLAIN, 40 << 20);
+        let at = big.as_ptr();
+        assert_eq!(big.len(), 40 << 20);
+        drop(big);
+        let again = Scratch::take(PLAIN, 36 << 20);
+        assert_eq!(again.len(), 36 << 20);
+        // Others may have taken it since (tests share the pool); only the length is certain.
+        let _ = at;
+        drop(again);
+        let huge = Scratch::take(PLAIN, POOL_MOST + 1);
+        assert_eq!(huge.len(), POOL_MOST + 1);
     }
 }
 

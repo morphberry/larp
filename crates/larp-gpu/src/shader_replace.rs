@@ -166,6 +166,10 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// The same program with the title's vignette left out (`no-vignette/`, compiled with
+    /// `-DLARP_NO_VIGNETTE`), used while the run leaves it out
+    /// (`larp_shader::emit::vignette_kept`); its own `heap-2097152/` variant as [`File::wide`].
+    no_vignette: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -217,7 +221,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "no-vignette", "no-vignette/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -273,7 +277,9 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    entry(hash, stage)
+        .map(|f| for_vignette(f, larp_shader::emit::vignette_kept()))
+        .and_then(pick_heap_variant)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -562,7 +568,53 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        if let Some(mut plain) = load_variant(&dir.join("no-vignette").join(&fname), file, "no-vignette", refused) {
+            plain.wide = load_variant(
+                &dir.join("no-vignette").join("heap-2097152").join(&fname),
+                file,
+                "no-vignette wide",
+                refused,
+            )
+            .map(Box::new);
+            file.no_vignette = Some(Box::new(plain));
+        }
     }
+}
+
+/// Keeps the title's vignette (`true`) or leaves it out (`false`, the default): the `F10`
+/// `vignette` row (`larp-hle` settings, before the title starts). Both the translations
+/// (`larp_shader::emit::ask_vignette`, its entries by hash) and the replacements
+/// ([`for_vignette`]) follow it, from the first program made on: a change takes effect at the
+/// next start.
+pub fn ask_vignette(kept: bool) {
+    larp_shader::emit::ask_vignette(kept);
+}
+
+/// What [`ask_vignette`] was last given: what the next start does.
+pub fn vignette_asked() -> bool {
+    larp_shader::emit::vignette_asked()
+}
+
+/// The `F10` menu's line for the `vignette` row: what this run does, and what the next start
+/// will, when that differs.
+pub fn vignette_status() -> String {
+    let now = larp_shader::emit::vignette_kept();
+    let asked = larp_shader::emit::vignette_asked();
+    let word = |kept: bool| if kept { "kept" } else { "left out" };
+    if now == asked {
+        format!("vignette {} in this run", word(now))
+    } else {
+        format!("vignette {} in this run; {} from the next start", word(now), word(asked))
+    }
+}
+
+/// The file of a program for a run that keeps the vignette or leaves it out: its
+/// `no-vignette/` variant while it is left out and the folder has one, else the file.
+fn for_vignette(file: &File, vignette_kept: bool) -> &File {
+    if vignette_kept {
+        return file;
+    }
+    file.no_vignette.as_deref().unwrap_or(file)
 }
 
 /// The file names of `paths` (those that are not valid Unicode left out).
@@ -775,6 +827,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        no_vignette: None,
     };
     Ok(((hash, stage), file))
 }
@@ -990,7 +1043,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+    let base = for_vignette(entry(hash, stage)?, larp_shader::emit::vignette_kept());
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1406,6 +1459,33 @@ mod tests {
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("off"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy(H, "compute", Some("0"), Some(62147), true, true), NvidiaShadowPolicy::SkipByOverride);
         assert_eq!(nvidia_shadow_policy("07c93bfb77fecebb", "compute", Some("0"), Some(61664), true, true), NvidiaShadowPolicy::UseO3);
+    }
+
+    fn file_at(path: &str) -> super::File {
+        super::File {
+            path: path.into(),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            no_vignette: None,
+        }
+    }
+
+    /// A run that leaves the vignette out takes a program's `no-vignette/` file where the folder
+    /// has one, and the file itself where it has none; a run that keeps it, the file.
+    #[test]
+    fn the_no_vignette_variant_is_used_only_while_the_vignette_is_left_out() {
+        let mut with = file_at("7c649c422f6208e4.pixel.dxil");
+        with.no_vignette = Some(Box::new(file_at("no-vignette/7c649c422f6208e4.pixel.dxil")));
+        assert_eq!(super::for_vignette(&with, false).path, std::path::Path::new("no-vignette/7c649c422f6208e4.pixel.dxil"));
+        assert_eq!(super::for_vignette(&with, true).path, std::path::Path::new("7c649c422f6208e4.pixel.dxil"));
+        let without = file_at("191ecaed66eea3b1.compute.dxil");
+        assert_eq!(super::for_vignette(&without, false).path, std::path::Path::new("191ecaed66eea3b1.compute.dxil"));
     }
 
     #[test]

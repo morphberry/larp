@@ -585,6 +585,12 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Bound once on its maker's throwaway list (`crate::prime`).
+    pub(crate) primed: bool,
+    /// Bound / executed indirectly on a recording list yet: the first of
+    /// each is timed for `crate::prime::line`.
+    pub(crate) bound: std::sync::atomic::AtomicBool,
+    pub(crate) executed: std::sync::atomic::AtomicBool,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -884,6 +890,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let primed = crate::prime::prime(&host.device, &pso);
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -899,6 +906,9 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                primed,
+                bound: std::sync::atomic::AtomicBool::new(false),
+                executed: std::sync::atomic::AtomicBool::new(false),
             });
         }
         let Some(g) = g else {
@@ -941,6 +951,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let primed = crate::prime::prime(&host.device, &pso);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -956,6 +967,9 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                primed,
+                bound: std::sync::atomic::AtomicBool::new(false),
+                executed: std::sync::atomic::AtomicBool::new(false),
             });
         }
 
@@ -1058,6 +1072,7 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        let primed = crate::prime::prime(&host.device, &pso);
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1082,6 +1097,9 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            primed,
+            bound: std::sync::atomic::AtomicBool::new(false),
+            executed: std::sync::atomic::AtomicBool::new(false),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

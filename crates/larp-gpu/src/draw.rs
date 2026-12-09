@@ -3040,9 +3040,14 @@ impl State {
     ) -> u32 {
         use larp_shader::emit::{
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+            USER_ZERO,
         };
         // Set between the parts of a large dispatch (`group_base`).
         if kind == USER_GROUP_BASE {
+            return 0;
+        }
+        // Added to the row of every other user-data read (`USER_ZERO`).
+        if kind == USER_ZERO {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -3154,6 +3159,12 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
+        // The film grain left out (`crate::grain`): the grainless twin, when the pipeline has
+        // one made, in its place (the same geometry stage, as the draw was checked for).
+        let p = match crate::grain::left_out_now().then(|| crate::pipeline::grainless_pipeline(self.pipeline as This)) {
+            Some(Some(g)) if g.rects == p.rects && g.mesh == p.mesh => g,
+            _ => p,
+        };
         let p = self.quad_pipeline(p);
         if !self.bind(list, p, false) {
             return false;
@@ -3379,8 +3390,17 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            if p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+            } else {
+                // Its first bind: timed for `crate::prime::line`.
+                let t = std::time::Instant::now();
+                // SAFETY: an open list and a live pipeline.
+                unsafe { l.SetPipelineState(&p.pso) };
+                crate::prime::first_bind(p.primed, t.elapsed().as_micros() as u64);
+                p.bound.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -4299,6 +4319,7 @@ impl State {
         };
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
+            crate::drops::graphics_dispatch(self.pipeline);
             return;
         }
         if !self.bind(list, p, true) {
@@ -5198,6 +5219,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::clear();
         if let Some(view) = host.mirror(index, handle, true) {
+            // An untold texture a draw reads is looked at before the lists run
+            // (`crate::texevents::refill_untold`).
+            crate::texevents::untold_read(&view);
             // Why the slot reads nothing: as made now, or as made before.
             #[cfg(feature = "diagnostics")]
             {
@@ -6888,9 +6912,11 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            crate::drops::reason("pipeline skipped");
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
+            crate::drops::reason("ray-tracing builder stage");
             return false;
         }
         const DRAW: u32 = 0;
@@ -6908,6 +6934,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            crate::drops::reason("no host pipeline");
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -6938,11 +6965,17 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
+            crate::drops::reason(match kind {
+                MESH => "pipeline is not a mesh one",
+                DISPATCH => "pipeline is not a compute one",
+                _ => "pipeline is not a draw one",
+            });
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
+            crate::drops::reason("arguments outside title buffers");
             return false;
         };
         let counter = match count {
@@ -6950,6 +6983,7 @@ impl State {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
+                    crate::drops::reason("count outside title buffers");
                     return false;
                 }
             },
@@ -6960,6 +6994,7 @@ impl State {
             .flatten()
         else {
             why("no host signature");
+            crate::drops::reason("no host signature");
             return false;
         };
         let offset = args.offset(arguments);
@@ -7003,6 +7038,7 @@ impl State {
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                crate::drops::reason("not bounded (no clamp or unaligned)");
                 return false;
             };
             #[cfg(feature = "diagnostics")]
@@ -7033,6 +7069,7 @@ impl State {
         };
         if !ran {
             why("prepare failed");
+            crate::drops::reason("prepare failed");
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -7074,6 +7111,8 @@ impl State {
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
+                let first = !p.executed.load(std::sync::atomic::Ordering::Relaxed);
+                let t = first.then(std::time::Instant::now);
                 list.list.ExecuteIndirect(
                     &signature,
                     max,
@@ -7081,7 +7120,12 @@ impl State {
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                );
+                if let Some(t) = t {
+                    // Its first indirect execution: timed for `crate::prime::line`.
+                    crate::prime::first_execute(p.primed, t.elapsed().as_micros() as u64);
+                    p.executed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         };
         #[cfg(feature = "diagnostics")]

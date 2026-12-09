@@ -34,6 +34,11 @@ const NULL_KIND_BUF_UAV: u8 = 3;
 const NULL_KIND_DEFAULT_SRV: u8 = 4;
 const NULL_KIND_BUF_UAV_RAW: u8 = 5;
 const NULL_KIND_BUF_UAV_FLOAT: u8 = 6;
+/// A slot whose view ended (its object was released) and that goes on showing the
+/// texture it showed ([`HostHeap::unmake_ended_views`]); until a draw reads it (then
+/// [`NULL_KIND_ENDED_READ`], said once) or the title writes it again.
+const NULL_KIND_ENDED_KEPT: u8 = 7;
+const NULL_KIND_ENDED_READ: u8 = 8;
 
 fn null_kind_for(view: &View) -> u8 {
     let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
@@ -85,6 +90,11 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Reverse index from `VIEWS` table entry index (`key as u32`) to the
+    /// shader-visible `(slot_index, key)` pairs written from that entry, so
+    /// [`HostHeap::unmake_ended_views`] runs in O(ended) via `ENDED` instead
+    /// of scanning every slot in `self.made`.
+    by_table_entry: Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -392,6 +402,11 @@ impl HostHeap {
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
+            if let Ok(h) = &heap {
+                // SAFETY: a plain query on a live device.
+                let step = u64::from(unsafe { host.device.GetDescriptorHandleIncrementSize(kind) });
+                crate::d3dtags::descriptors(if sampler { "descriptor-heap-samplers" } else { "descriptor-heap-views" }, h, u64::from(count) * step);
+            }
             heap
         };
         // A view heap: a null slot, the single slots and the staged views
@@ -542,6 +557,7 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            by_table_entry: Mutex::new(std::collections::HashMap::new()),
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
@@ -1217,13 +1233,139 @@ impl HostHeap {
             let [tag, i, generation] = super::read_record::<3>(handle);
             crate::texevents::nulled_naming((tag == VIEW_TAG).then(|| view_at(i, generation)).flatten().as_ref());
         }
-        self.unmake(index);
+        self.unmake(index, "linger");
         true
+    }
+
+    /// The format and size of the texture host slot `index` shows, if any (a log line's).
+    fn shown_shape(&self, index: u32) -> Option<(u32, u64, u32)> {
+        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a live resource the slot holds.
+        let d = unsafe { kept.as_ref()?.GetDesc() };
+        Some((d.Format.0 as u32, d.Width, d.Height))
+    }
+
+    /// Whether host slot `index` shows a real 2D texture: a resource kept
+    /// there that is not the stand-in and is a 2D texture (not a buffer).
+    fn shows_real_2d(&self, index: u32) -> bool {
+        use windows::core::Interface;
+        let Some(slot) = self.kept.get(index as usize) else { return false };
+        let kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(resource) = kept.as_ref() else { return false };
+        let neutral = host().and_then(|h| h.neutral_texture()).map(|t| t.as_raw());
+        if neutral == Some(resource.as_raw()) {
+            return false;
+        }
+        // SAFETY: a live resource the slot holds.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D }
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    /// Unmakes shader-visible descriptor slots whose view table entry has ended
+    /// (`descriptor::forget`, because its title `Resource` was released),
+    /// releasing both alias-pool and committed texture/buffer references.
+    ///
+    /// - Uses `ended_entries` (from `descriptor::ended_in`) to look up only
+    ///   affected slots in `self.by_table_entry` in O(ended) time, avoiding an
+    ///   O(heap_size) scan under `SHADER_HEAPS`.
+    /// - Gates each slot on `crate::texevents::linger_over(handle)` under the
+    ///   stripe lock (same judgement as [`HostHeap::unmake_shown`]) so a
+    ///   lingering/held/freed-held slot is never nulled out from under an
+    ///   unsubmitted recording list.
+    /// - Notifies `crate::texevents::not_shown(handle)` and `nulled()` after
+    ///   unmaking so the registry releases its `Hosted` pin as well.
+    pub(crate) fn unmake_ended_views(&self, base: u64, step: u64, ended_entries: Option<&[u32]>) -> usize {
+        let candidates: Vec<(u32, u64)> = match ended_entries {
+            Some(entries) => {
+                let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
+                let mut out = Vec::new();
+                for &entry in entries {
+                    if let Some(slots) = map.remove(&entry) {
+                        out.extend(slots);
+                    }
+                }
+                out
+            }
+            None => {
+                // `ENDED` wrapped (>16k releases since last sweep): inspect only
+                // tracked table entries (not all 83k+ heap slots).
+                let tracked: Vec<(u32, u32, u32)> = {
+                    let map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
+                    map.values()
+                        .flat_map(|v| v.iter().copied())
+                        .map(|(slot, key)| (slot, key as u32, (key >> 32) as u32))
+                        .collect()
+                };
+                if tracked.is_empty() {
+                    return 0;
+                }
+                let ended = super::filter_ended_entries(&tracked);
+                let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
+                for &(_, key) in &ended {
+                    if let Some(slots) = map.get_mut(&(key as u32)) {
+                        slots.retain(|&(_, k)| k != key);
+                        if slots.is_empty() {
+                            map.remove(&(key as u32));
+                        }
+                    }
+                }
+                ended
+            }
+        };
+        if candidates.is_empty() {
+            return 0;
+        }
+        let mut count = 0;
+        let mut deferred: Vec<(u32, u64)> = Vec::new();
+        for (index, expected_key) in candidates {
+            let handle = base + u64::from(index) * step;
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !self.made.get(index as usize).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed) == expected_key) {
+                continue;
+            }
+            if !crate::texevents::linger_over(handle) {
+                deferred.push((index, expected_key));
+                continue;
+            }
+            // The console's slot names memory, so it goes on reading what it last
+            // held: a plain 2D view over a real texture keeps that texture (no
+            // stand-in, no null) until the title writes the slot again, the slot
+            // is freed (`slot_returning`) or the heap goes. Decided here, once;
+            // the descriptor is left as it is and the slot counts as unmade, so a
+            // later draw's read leaves it alone and the title's next write makes
+            // it and retires what it showed (`keep`).
+            let ended = view_at(expected_key as u32, (expected_key >> 32) as u32);
+            if keeps_shown_at_end(ended.as_ref(), self.shows_real_2d(index)) {
+                if let Some(view) = ended.as_ref().filter(|_| crate::diag::screens()) {
+                    crate::standin::ended(true, view, index, handle, self.shown_shape(index));
+                }
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.null_kind[index as usize].store(NULL_KIND_ENDED_KEPT, std::sync::atomic::Ordering::Relaxed);
+                crate::texevents::not_shown(handle);
+                continue;
+            }
+            if let Some(view) = ended.as_ref().filter(|_| crate::diag::screens()) {
+                crate::standin::ended(false, view, index, handle, self.shown_shape(index));
+            }
+            self.unmake(index, "unmake-ended");
+            crate::texevents::not_shown(handle);
+            crate::texevents::nulled();
+            count += 1;
+        }
+        if !deferred.is_empty() {
+            let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, key) in deferred {
+                map.entry(key as u32).or_default().push((index, key));
+            }
+        }
+        count
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1245,7 +1387,7 @@ impl HostHeap {
 
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
-    fn unmake(&self, index: u32) {
+    fn unmake(&self, index: u32, why: &'static str) {
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
@@ -1253,19 +1395,30 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
+        // A plain 2D texture's slot samples grey, not zeros: zeros read through the
+        // title's YCoCg and two-channel normals are green, and a car painted
+        // from them in that frame stays green (0c155d3).
+        let stand_in = match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
-                null_for(&view, self.cpu(index));
                 self.null_kind[index as usize]
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
+                match counted_only(why, &view) {
+                    Some(reason) => crate::standin::counted(reason),
+                    None => crate::standin::written(why, String::new, index, 0, &view, false),
+                }
+                neutral_for(&view, self.cpu(index))
             }
             None => {
                 null_view(self.cpu(index));
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+                None
             }
+        };
+        match stand_in {
+            Some(texture) => self.keep_shown(index, texture),
+            None => self.keep(index, None),
         }
-        self.keep(index, None);
     }
 
     /// The title slots that hold buffer views.
@@ -1460,7 +1613,14 @@ impl HostHeap {
             make(view, self.cpu(index))
         };
         if kept.is_none() {
-            null_for(view, self.cpu(index));
+            // Plain 2D SRVs bind `Host`'s `'static` neutral texture instead of
+            // null zeros; `Host` owns it for the process lifetime, so command
+            // lists do not need to clone or retain it in `HostList::held`.
+            match counted_only("make_held", view) {
+                Some(reason) => crate::standin::counted(reason),
+                None => crate::standin::written("make_held", String::new, index, 0, view, false),
+            }
+            let _ = neutral_for(view, self.cpu(index));
         }
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
@@ -1815,6 +1975,11 @@ impl HostHeap {
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
+                // A slot that kept its texture at its view's end (counted once) is read.
+                if self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == NULL_KIND_ENDED_KEPT {
+                    self.null_kind[index as usize].store(NULL_KIND_ENDED_READ, std::sync::atomic::Ordering::Relaxed);
+                    crate::standin::ended_read(index, handle);
+                }
             } else {
                 // (A slot made null meanwhile whose record names no view now:
                 // a hold of it is over; the title's write ends it, not a bind.)
@@ -1834,6 +1999,9 @@ impl HostHeap {
             // showing the same texture at its old levels until it has
             // (`crate::texevents::hold`; made then by the drain).
             let event = crate::texevents::takes(&view);
+            // The slot keeps the texture it shows instead of reading null
+            // or the stand-in (decided here, at the write).
+            let mut shown_kept = false;
             let mut making = None;
             // (What the registry had for the record when that was decided:
             // the slot is made of it.)
@@ -1863,6 +2031,11 @@ impl HostHeap {
                 // is not asked.)
                 if view.is_buffer() && prev_made == 0 {
                     crate::texevents::not_held(handle);
+                } else if !self.sampler && reads_zeros(&view) && crate::texevents::linger_dropped(handle) {
+                    // A null view over a slot that showed a texture of the
+                    // registry: the slot keeps showing it, lingering, until
+                    // the next record's copy lands or the linger ends.
+                    shown_kept = true;
                 } else {
                     crate::texevents::not_shown(handle);
                 }
@@ -1881,20 +2054,43 @@ impl HostHeap {
             // waits and the next submission makes copy and slot
             // (`super::stated_late`).
             let waiting = if for_draw { None } else { view.waiting_texture() };
+            // Diagnostic log: (title fills it, told) of a waiting texture.
+            let mut wait_state: Option<(bool, bool)> = None;
+            let mut why: &'static str = "make-none";
             let waiting = waiting.filter(|&texture| {
                 let object = texture as crate::object::This;
-                if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {
-                    return true;
+                let (fills, told) = (crate::resource::title_fills(object), crate::texevents::object_told(object));
+                wait_state = Some((fills, told));
+                match waiting_fate(fills, told, by == By::Drain) {
+                    WaitingFate::Wait => true,
+                    WaitingFate::WaitForNext => {
+                        super::stated_late(texture);
+                        true
+                    }
+                    WaitingFate::Make => {
+                        #[cfg(feature = "diagnostics")]
+                        super::MAKINGS[super::COPY_AT_WRITE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }
+                    WaitingFate::MakeFilled => {
+                        // No statement, and the title fills it: the host
+                        // copy is made now and filled once from title
+                        // memory, ahead of the next submission, so the slot
+                        // shows real content and never waits for a notice
+                        // that may not come.
+                        if let Some(host) = crate::resource::host_copy(object) {
+                            crate::texevents::object_filled_untold(object, &host);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        super::MAKINGS[super::COPY_AT_WRITE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }
                 }
-                if by == By::Drain {
-                    super::stated_late(texture);
-                }
-                #[cfg(feature = "diagnostics")]
-                super::MAKINGS[if by == By::Drain { super::COPY_LEFT_BY_DRAIN } else { super::COPY_AT_WRITE }]
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                by == By::Drain
             });
             if let Some(texture) = waiting {
+                if let Some((fills, told)) = wait_state {
+                    crate::standin::waits(texture, handle, index, fills, told);
+                }
                 super::wait_for(texture, handle);
                 // A statement recorded between the question above and the
                 // slot's waiting found no slot to make the copy for
@@ -1907,6 +2103,13 @@ impl HostHeap {
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
+            if !later && super::is_table_generation((key >> 32) as u32) {
+                let mut map = self.by_table_entry.lock().unwrap_or_else(|e| e.into_inner());
+                let slots = map.entry(key as u32).or_default();
+                if !slots.contains(&(index, key)) {
+                    slots.push((index, key));
+                }
+            }
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1934,7 +2137,9 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let no_entry = found.no_entry();
+                let miss = found.miss();
+                let event = make_event_found(self.cpu(index), &view, found.take());
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -1942,7 +2147,23 @@ impl HostHeap {
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                        crate::texevents::unshown(handle);
+                        why = refused_why(no_entry, miss);
+                        if no_entry {
+                            // A streamed texture (a mip handle with no
+                            // entry yet) is detiled first, once: its job
+                            // goes to the front of the queue.
+                            if miss == Some(crate::texevents::Miss::Creation)
+                                && let View::Placed(_, _, desc) = &view
+                            {
+                                crate::mips::promote(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                            }
+                            // Made again once, when the entry arrives
+                            // (`crate::texevents::early_ready`), if the
+                            // record is still this one.
+                            crate::texevents::wait_entry(handle, key, &view);
+                        } else {
+                            crate::texevents::unshown(handle);
+                        }
                     }
                     (Some(_), Some(m)) => crate::texevents::slot_made(m),
                     (Some(_), None) => {}
@@ -1954,7 +2175,27 @@ impl HostHeap {
                 make(&view, self.cpu(index))
             };
             let mut skip_keep_none = false;
+            let mut stand_in: Option<&'static ID3D12Resource> = None;
             if kept.is_none() && !self.sampler {
+                // A slot that waits for its texture's fill notice keeps the
+                // real 2D texture it shows (the stand-in is for a first
+                // display only); decided here, at the write.
+                if waiting.is_some() && keeps_shown_for_wait(is_plain_2d(&view), self.shows_real_2d(index)) {
+                    shown_kept = true;
+                }
+                if shown_kept {
+                    skip_keep_none = true;
+                    crate::standin::counted_kept();
+                } else {
+                if why == "make-none" {
+                    if waiting.is_some() {
+                        why = "object-waits";
+                    } else if view.is_buffer() {
+                        why = "buffer-view";
+                    } else if matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) {
+                        why = "sampler-in-views";
+                    }
+                }
                 let wanted = null_kind_for(&view);
                 if crate::perf_flags::opt_view_mirror()
                     && prev_made == 0
@@ -1963,11 +2204,30 @@ impl HostHeap {
                 {
                     skip_keep_none = true;
                 } else {
-                    null_for(&view, self.cpu(index));
+                    // A plain 2D texture waiting for its upload samples grey meanwhile,
+                    // not zeros (see `unmake`). A null view (no object, address 0)
+                    // reads zeros ([`neutral_for`]) and is only counted.
+                    if let Some(reason) = counted_only(why, &view) {
+                        crate::standin::counted(reason);
+                    } else {
+                        crate::standin::written(
+                            why,
+                            || format!("by={by:?} later={later} again={again} wait_state={wait_state:?}"),
+                            index,
+                            handle,
+                            &view,
+                            true,
+                        );
+                    }
+                    stand_in = neutral_for(&view, self.cpu(index));
                     self.null_kind[index as usize].store(wanted, std::sync::atomic::Ordering::Relaxed);
+                }
                 }
             } else if kept.is_some() {
                 self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                if matches!(&kept, Some((Some(_), _))) {
+                    crate::standin::released(index, handle, &view);
+                }
             }
             // A shader view the title placed at an object's memory, made
             // at its write.
@@ -1979,14 +2239,20 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            if !shown_kept {
+                self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            }
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
-                self.keep(index, kept.flatten());
+                match (kept.flatten(), stand_in) {
+                    (Some(resource), _) => self.keep(index, Some(resource)),
+                    (None, Some(texture)) => self.keep_shown(index, texture),
+                    (None, None) => self.keep(index, None),
+                }
             }
         }
         Some(view)
@@ -3684,7 +3950,7 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    make_event_found(at, view, crate::texevents::lookup(view))
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -3692,6 +3958,7 @@ fn make_event(
 /// `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    view: &View,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
@@ -3711,12 +3978,20 @@ fn make_event_found(
     // (Made here if neither the texture thread nor a drain needed it yet;
     // none: the host had no memory for it.)
     let Some(texture) = hosted.texture(crate::texevents::Maker::Slot) else {
+        hosted.log_refused("slot-texture", crate::standin::address_of(view), "no host texture for the entry");
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let fit = fits(texture, Some(&mut desc.Format), false, &[]);
+    let inside = fit && in_texture(texture, &view_words(&desc), 4, false);
+    if !fit || !inside {
+        hosted.log_refused(
+            if fit { "in_texture" } else { "fits" },
+            crate::standin::address_of(view),
+            &if crate::diag::screens() { format!("view words {words:?}") } else { String::new() },
+        );
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -3917,6 +4192,146 @@ pub(crate) mod texture_check {
             );
         }
     }
+}
+
+/// Whether the title's view `format` is an sRGB one: RGBA8, BC1, BC2, BC3,
+/// BGRA8, BGRX8 or BC7.
+fn title_view_is_srgb(format: u32) -> bool {
+    matches!(crate::resource::pc_format(format), 29 | 72 | 75 | 78 | 91 | 93 | 99)
+}
+
+/// Whether `view` names no texture at all (a null object, or placed memory
+/// at address 0): it reads zeros, never the grey stand-in. Only a view of a
+/// real texture still to come gets the stand-in.
+fn reads_zeros(view: &View) -> bool {
+    match view {
+        View::Shader(object, _) => *object == 0,
+        View::Placed(false, _, desc) => desc[10] == 0 && desc[11] == 0,
+        _ => false,
+    }
+}
+
+/// The reason for a null write that is counted and not said: a buffer view,
+/// a null view of no object, a view of address 0 ([`crate::standin::counted`]).
+fn counted_only(why: &str, view: &View) -> Option<&'static str> {
+    match why {
+        "buffer-view" => Some("buffer-view"),
+        "make-none" if reads_zeros(view) => Some("make-none-null"),
+        "registry-refused-nomemory" => Some("registry-null-nomemory"),
+        // A null view at a linger's or a view's end reads zeros, as a null of the title's.
+        "linger" if reads_zeros(view) => Some("linger-null"),
+        "unmake-ended" if reads_zeros(view) => Some("unmake-ended-null"),
+        _ => None,
+    }
+}
+
+/// Why a registry view made no slot, by the miss: waiting for an entry
+/// ([`crate::texevents::Miss::waits`]), memory 0, another description, or
+/// a texture the host refused or the view does not fit.
+fn refused_why(no_entry: bool, miss: Option<crate::texevents::Miss>) -> &'static str {
+    use crate::texevents::Miss;
+    match (no_entry, miss) {
+        (true, _) => "registry-no-entry",
+        (_, Some(Miss::NoMemory)) => "registry-refused-nomemory",
+        (_, Some(Miss::Other)) => "registry-refused-other",
+        (_, Some(_)) => "registry-refused-miss",
+        (_, None) => "registry-refused-made",
+    }
+}
+
+/// Whether `view` is a plain 2D texture view (not an array, a buffer, 1D,
+/// 3D or cube).
+fn is_plain_2d(view: &View) -> bool {
+    const TEXTURE2D: u32 = 4;
+    match view {
+        View::Shader(_, Some(desc)) => desc[1] == TEXTURE2D,
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1] == TEXTURE2D,
+        _ => false,
+    }
+}
+
+/// What a slot written with a view of a texture object that has no host copy
+/// does ([`HostHeap::make_from`]): waits for its copy, waits for the next
+/// submission to make it and fill it, or makes it now (filled from the
+/// title's statement, or from title memory when there is none).
+#[derive(Debug, PartialEq, Eq)]
+enum WaitingFate {
+    Wait,
+    WaitForNext,
+    Make,
+    MakeFilled,
+}
+
+/// The fate of a slot whose texture waits for a host copy: `fills`: the
+/// title fills the texture itself; `told`: an event said its memory written;
+/// `drain`: the write is inside a submission's drain, whose lists a fill
+/// queued now would come behind. A texture the title does not fill waits; one
+/// it fills never waits for a notice that may not come.
+fn waiting_fate(fills: bool, told: bool, drain: bool) -> WaitingFate {
+    match (fills, drain, told) {
+        (false, _, _) => WaitingFate::Wait,
+        (true, true, _) => WaitingFate::WaitForNext,
+        (true, false, true) => WaitingFate::Make,
+        (true, false, false) => WaitingFate::MakeFilled,
+    }
+}
+
+/// Whether a slot whose view ended keeps the real 2D texture it shows rather than
+/// taking the stand-in or a null: a plain 2D view (not null) over a real 2D texture.
+fn keeps_shown_at_end(view: Option<&View>, shows_real_2d: bool) -> bool {
+    shows_real_2d && view.is_some_and(|v| is_plain_2d(v) && !reads_zeros(v))
+}
+
+/// Whether a slot that waits for its texture keeps the real 2D texture it
+/// shows rather than taking the stand-in: only for a 2D view over a real 2D
+/// texture. A first display (nothing real shown) takes the stand-in.
+fn keeps_shown_for_wait(new_is_plain_2d: bool, shows_real_2d: bool) -> bool {
+    new_is_plain_2d && shows_real_2d
+}
+
+/// Binds `Host`'s cached 1x1 mid-grey texture for a plain 2D SRV slot at `at`
+/// and returns its `'static` reference for [`HostHeap::keep_shown`].
+/// Everything else — including `TEXTURE2D_ARRAY`, where a 1-slice stand-in
+/// cannot satisfy slices `>= 1` — falls back to [`null_for`].
+fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<&'static ID3D12Resource> {
+    // A null object or an address 0 is no texture that is coming: it reads
+    // zeros, as a null view does on the console.
+    if reads_zeros(view) {
+        null_for(view, at);
+        return None;
+    }
+    if !is_plain_2d(view) {
+        null_for(view, at);
+        return None;
+    }
+    let Some(host) = host() else {
+        return None;
+    };
+    let Some(texture) = host.neutral_texture() else {
+        null_for(view, at);
+        return None;
+    };
+    // Decided here, at the slot write: an sRGB title view reads the stand-in
+    // as a mid-tone (about 0.21 linear) rather than 0.5 linear (near white).
+    let srgb = match view {
+        View::Shader(_, Some(desc)) => title_view_is_srgb(desc[0]),
+        View::Placed(false, resource, desc) => {
+            title_view_is_srgb(if desc[0] == 0 { resource[8] } else { desc[0] })
+        }
+        _ => false,
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: if srgb { DXGI_FORMAT_R8G8B8A8_UNORM_SRGB } else { DXGI_FORMAT_R8G8B8A8_UNORM },
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+        },
+    };
+    // SAFETY: a slot of our heap, a live `'static` texture in shader-read state.
+    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
+    crate::shows::wrote(at, Some(texture), "neutral");
+    Some(texture)
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -5209,6 +5624,279 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn null_views_read_zeros_and_real_pending_ones_the_stand_in() {
+        let plain = Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(reads_zeros(&View::Shader(0, plain)), "null object");
+        assert!(!reads_zeros(&View::Shader(0x1000, plain)), "an object that waits for its copy");
+        let mut desc = [0u32; 16];
+        assert!(reads_zeros(&View::Placed(false, [0; 14], desc)), "address 0");
+        desc[10] = 0x1000;
+        assert!(!reads_zeros(&View::Placed(false, [0; 14], desc)), "a placed texture to come");
+        desc[10] = 0;
+        desc[11] = 1;
+        assert!(!reads_zeros(&View::Placed(false, [0; 14], desc)), "a high address");
+        assert!(!reads_zeros(&View::Constant(0, 0)));
+        // Counted, not said: buffer views, null make-none, address 0.
+        assert_eq!(counted_only("buffer-view", &View::Shader(5, None)), Some("buffer-view"));
+        assert_eq!(counted_only("make-none", &View::Shader(0, plain)), Some("make-none-null"));
+        assert_eq!(counted_only("make-none", &View::Shader(5, plain)), None);
+        assert_eq!(counted_only("object-waits", &View::Shader(0, plain)), None);
+        assert_eq!(counted_only("linger", &View::Shader(0, plain)), Some("linger-null"));
+        assert_eq!(counted_only("linger", &View::Shader(5, plain)), None, "a linger of a texture is said");
+        assert_eq!(counted_only("unmake-ended", &View::Shader(0, plain)), Some("unmake-ended-null"));
+        assert_eq!(counted_only("registry-no-entry", &View::Shader(5, plain)), None);
+    }
+
+    #[test]
+    fn refused_is_split_by_the_miss() {
+        use crate::texevents::Miss;
+        assert_eq!(refused_why(true, Some(Miss::Creation)), "registry-no-entry");
+        assert_eq!(refused_why(true, Some(Miss::NoEntry)), "registry-no-entry");
+        assert_eq!(refused_why(false, Some(Miss::NoMemory)), "registry-refused-nomemory");
+        assert_eq!(refused_why(false, Some(Miss::Other)), "registry-refused-other");
+        assert_eq!(refused_why(false, None), "registry-refused-made");
+    }
+
+    #[test]
+    fn a_title_filled_texture_is_filled_not_waited_for_and_a_shown_texture_is_kept() {
+        // (fills, told, drain)
+        assert_eq!(waiting_fate(true, false, false), WaitingFate::MakeFilled);
+        assert_eq!(waiting_fate(true, true, false), WaitingFate::Make);
+        assert_eq!(waiting_fate(true, false, true), WaitingFate::WaitForNext);
+        assert_eq!(waiting_fate(true, true, true), WaitingFate::WaitForNext);
+        assert_eq!(waiting_fate(false, false, false), WaitingFate::Wait);
+        assert_eq!(waiting_fate(false, true, true), WaitingFate::Wait);
+        // A slot that waits keeps a real 2D texture it shows; a first
+        // display (nothing real) or a view of another kind does not.
+        assert!(keeps_shown_for_wait(true, true));
+        assert!(!keeps_shown_for_wait(true, false));
+        assert!(!keeps_shown_for_wait(false, true));
+    }
+
+    #[test]
+    fn a_slot_whose_view_ended_keeps_a_real_plain_2d_texture_only() {
+        let plain = Some([29, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let cube = Some([29, 9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let object = View::Shader(0x1000, plain);
+        assert!(keeps_shown_at_end(Some(&object), true), "a 2D object view over a real texture");
+        assert!(!keeps_shown_at_end(Some(&object), false), "nothing real shown: the stand-in as before");
+        assert!(!keeps_shown_at_end(Some(&View::Shader(0, plain)), true), "a null view reads zeros");
+        assert!(!keeps_shown_at_end(Some(&View::Shader(0x1000, cube)), true), "not a plain 2D view");
+        assert!(!keeps_shown_at_end(None, true), "no view to judge");
+    }
+
+    #[test]
+    fn neutral_for_binds_plain_2d_and_falls_back_to_null_for_2d_array() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        let expected = host.neutral_texture().expect("startup neutral texture");
+        // SAFETY: local 2-slot CBV/SRV/UAV heap on the host device.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                ..Default::default()
+            })
+        }
+        .expect("descriptor heap");
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let inc = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + inc as usize };
+
+        // (Object 1: a real texture to come. Object 0 is null and reads zeros.)
+        let plain_2d = View::Shader(1, Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(neutral_for(&View::Shader(0, Some([28, 4, 0, 0, 0, 0, 0, 0, 0, 0])), start).is_none(), "a null object reads zeros");
+        let first = neutral_for(&plain_2d, start).expect("plain 2D SRV gets neutral stand-in");
+        assert_eq!(first.as_raw(), expected.as_raw());
+        let second = neutral_for(&plain_2d, start).expect("repeated plain 2D SRV keeps same static resource");
+        assert_eq!(second.as_raw(), first.as_raw());
+
+        let array_2d = View::Shader(0, Some([28, 5, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(neutral_for(&array_2d, slot1).is_none(), "2D array SRV must keep null fallback");
+    }
+
+    /// Transitions `tex` from `NEUTRAL_SHADER_READ` to `COPY_SOURCE` and reads
+    /// back texel `(0, 0)` to verify both uploaded contents and initial state.
+    unsafe fn readback_neutral_texel(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+        tex: &ID3D12Resource,
+    ) -> [u8; 4] {
+        use windows::core::Interface;
+        unsafe {
+            let mut readback: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 256,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .expect("readback buffer");
+            let readback = readback.expect("readback buffer");
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("allocator");
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("list");
+            list.ResourceBarrier(&[crate::host::transition(
+                tex,
+                crate::host::NEUTRAL_SHADER_READ,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(readback.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 1,
+                            Height: 1,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(tex.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            let _ = std::mem::ManuallyDrop::into_inner(dst.pResource);
+            let _ = std::mem::ManuallyDrop::into_inner(src.pResource);
+            list.Close().expect("close");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            queue.ExecuteCommandLists(&[Some(Interface::cast(&list).expect("cast"))]);
+            queue.Signal(&fence, 1).expect("signal");
+            fence
+                .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+                .expect("wait");
+            let mut ptr = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut ptr)).expect("map readback");
+            let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), 4);
+            let texel = [slice[0], slice[1], slice[2], slice[3]];
+            readback.Unmap(0, None);
+            texel
+        }
+    }
+
+    #[test]
+    fn neutral_texture_uploads_mid_grey_and_reaches_shader_read_state() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU; skipped");
+            return;
+        };
+        // SAFETY: standalone DIRECT queue + readback copy validating the 0x80 texel
+        // and the `NEUTRAL_SHADER_READ -> COPY_SOURCE` transition.
+        unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("direct queue");
+            let tex = crate::host::make_neutral_texture(&host.device, &queue).expect("make_neutral_texture");
+            // Deliberate change: the stand-in's alpha is 0 so missing layers vanish (char texture washout fix).
+            assert_eq!(readback_neutral_texel(&host.device, &queue, &tex), [0x80, 0x80, 0x80, 0x00]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools)"]
+    fn neutral_texture_passes_d3d12_debug_layer_and_gbv() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::core::Interface;
+        // SAFETY: isolated debug-layer + GBV device verifying barrier state tracking,
+        // shader-visible SRV creation, and null 2D-array fallback.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut debug).expect("the debug layer");
+            let debug = debug.expect("the debug layer");
+            debug.EnableDebugLayer();
+            if let Ok(d1) = debug.cast::<ID3D12Debug1>() {
+                d1.SetEnableGPUBasedValidation(true);
+            }
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let info_queue: ID3D12InfoQueue = device.cast().expect("ID3D12InfoQueue");
+            info_queue.ClearStoredMessages();
+
+            let direct_queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("direct queue");
+            let tex = crate::host::make_neutral_texture(&device, &direct_queue).expect("make_neutral_texture");
+
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .expect("shader-visible heap");
+            let start = heap.GetCPUDescriptorHandleForHeapStart();
+            let inc = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let slot1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + inc as usize };
+
+            let srv_2d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            device.CreateShaderResourceView(&tex, Some(&srv_2d), start);
+            let null_array = null_like_desc(&[28, 5, 0, 0, 0, 0, 0, 0, 0, 0]).expect("2D array null desc");
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_array), slot1);
+
+            // Deliberate change: the stand-in's alpha is 0 so missing layers vanish (char texture washout fix).
+            assert_eq!(readback_neutral_texel(&device, &direct_queue, &tex), [0x80, 0x80, 0x80, 0x00]);
+
+            let n = info_queue.GetNumStoredMessages();
+            let mut messages = Vec::new();
+            for i in 0..n {
+                let mut size = 0;
+                if info_queue.GetMessage(i, None, &mut size).is_ok() && size > 0 {
+                    let mut buf = vec![0u64; size.div_ceil(8)];
+                    let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if info_queue.GetMessage(i, Some(msg), &mut size).is_ok() {
+                        let raw = std::slice::from_raw_parts((*msg).pDescription, (*msg).DescriptionByteLength);
+                        messages.push(String::from_utf8_lossy(raw).trim_end_matches('\0').to_owned());
+                    }
+                }
+            }
+            assert!(
+                n == 0 && device.GetDeviceRemovedReason().is_ok(),
+                "D3D12 debug layer / GBV reported {n} message(s): {messages:?}"
+            );
+        }
     }
 
     /// Only a sampler's records are taken for one in a heap of views.

@@ -1628,17 +1628,47 @@ fn read_back(
 /// `item_copy`): subresource `subresource` of title texture `resource` into
 /// the item's block `buffer` at `footprint`, recorded in title list `this`
 /// where it stands, as a read back of [`copy_texture_region`]'s.
-/// False if there is no list or host copy.
+/// None if there is no list or host copy.
 pub(crate) fn copy_into_block(
     this: This,
     resource: This,
     subresource: u32,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-) -> bool {
+) -> Option<CopySeen> {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
-        return false;
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
+        return None;
+    };
+    let texture = &copy.texture;
+    // Barriers around the copy: ported from upstream pull request #2259
+    // (larpcity/larp, head 100e344; by its author there), fixing readback
+    // copies of a title texture (the camera photo) that were recorded with
+    // no barrier after the passes that write it. The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
+    // on the console and may not transition the texture into a copy-source
+    // layout first. For title-managed textures (`rest().is_none()`), bracket
+    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
+    // current layout does not allow copy reads, or emit a copy-before barrier
+    // otherwise so prior GPU writes (and DCC on AMD) are visible to
+    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
+    // transitioned by `uses` via `own_use`.
+    let bracket = if copy.rest().is_none() {
+        list.layout_of_now(&copy, subresource)
+            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+    } else {
+        None
+    };
+    // For the once-per-photo confirm line (`crate::copyback::buffers::item_copy`).
+    let seen = CopySeen {
+        layout: if copy.rest().is_none() { list.layout_of_now(&copy, subresource) } else { None },
+        branch: if copy.rest().is_some() {
+            "layer-owned (own_use)"
+        } else if bracket.is_some() {
+            "layout bracket to COPY_SOURCE"
+        } else {
+            "CopyBefore/CopyAfter waits"
+        },
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1647,6 +1677,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([to_barrier, _]) = bracket {
+        crate::barriers::record_textures(&list.list, &[to_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1662,8 +1697,21 @@ pub(crate) fn copy_into_block(
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    if let Some([_, from_barrier]) = bracket {
+        crate::barriers::record_textures(&list.list, &[from_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
     list.keep(buffer);
-    true
+    Some(seen)
+}
+
+/// What [`copy_into_block`] found, for the confirm line: the host layout of
+/// the subresource before the copy (None for a layer-owned texture or one
+/// out of range) and the branch taken.
+pub(crate) struct CopySeen {
+    pub(crate) layout: Option<u32>,
+    pub(crate) branch: &'static str,
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -2419,6 +2467,7 @@ extern "system" fn execute_indirect(
             }
         });
     } else {
+        crate::drops::reason("signature shape, or arguments or count not in a buffer");
         #[cfg(feature = "diagnostics")]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",
@@ -2430,19 +2479,14 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
-        tracing::warn!(
-            stride,
-            ?args,
-            max,
-            address = ?address.map(|a| format!("{a:#x}")),
-            counted = !count.is_null(),
-            "indirect execution: dropped (said once per signature)"
-        );
-    }
+    // By signature and reason, counted for the 5 s line; the first of each
+    // pair (and of each signature, as before) is said, rate-limited.
+    let kind = args.first().and_then(|a| a.first()).copied().unwrap_or(u32::MAX);
+    crate::drops::indirect(
+        signature as usize,
+        (kind, stride, max),
+        (address.is_some(), !count.is_null()),
+    );
 }
 
 /// Indirect executions dropped since the last call.

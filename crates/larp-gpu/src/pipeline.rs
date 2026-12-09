@@ -64,6 +64,11 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// It is the grainless twin of a program with film grain ([`Shader::grainless`]): translated
+    /// with `larp_shader::emit::with_grain_left_out`.
+    grainless: bool,
+    /// Its grainless twin, made on first ask ([`Shader::grainless`]).
+    twin: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +117,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                grainless: false,
+                twin: OnceLock::new(),
             })
         })
         .clone()
@@ -138,6 +145,28 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// A pixel program's grainless twin (`crate::grain`): the same container, translated without
+    /// the film grain's noise term; `None` for any program but the eight with grain
+    /// (`crate::grain::has_grain`, by hash: no program's code is read to tell). Its hash is the program's with `-grainless`, so no
+    /// replacement applies to it and its pipelines have keys of their own.
+    pub(crate) fn grainless(&self) -> Option<&Arc<Shader>> {
+        self.twin
+            .get_or_init(|| {
+                (self.stage == "pixel" && !self.grainless && crate::grain::has_grain(&self.hash)).then(|| {
+                    Arc::new(Shader {
+                        stage: self.stage,
+                        hash: format!("{}-grainless", self.hash),
+                        container: self.container.clone(),
+                        translated: OnceLock::new(),
+                        quad: OnceLock::new(),
+                        grainless: true,
+                        twin: OnceLock::new(),
+                    })
+                })
+            })
+            .as_ref()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -145,7 +174,11 @@ impl Shader {
             &self.translated,
             || {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = if self.grainless {
+                    larp_shader::emit::with_grain_left_out(|| translate(&self.container, false))
+                } else {
+                    translate(&self.container, false)
+                };
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -390,6 +423,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        grainless: false,
+        twin: OnceLock::new(),
     }))
 }
 
@@ -551,6 +586,8 @@ struct Pipeline {
     /// start if the list had it (`make::listed`), else queued when a draw
     /// first asks for it.
     quad: OnceLock<Arc<make::Pending>>,
+    /// Its grainless twin's ([`grainless_pipeline`]): `None` if no stage has film grain.
+    grainless: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
 }
@@ -601,6 +638,32 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     }
     let p = pipeline(this);
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
+}
+
+/// The grainless twin of a title pipeline's host pipeline (`crate::grain`): its pixel program's
+/// grainless twin (`Shader::grainless`) in its place, the same graphics state. `None` for a
+/// pipeline with no film grain, and while the twin is being made (queued on first ask).
+pub(crate) fn grainless_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    let twin = p.grainless.get_or_init(|| {
+        let mut swapped = false;
+        let shaders: Vec<Arc<Shader>> = p
+            .shaders
+            .iter()
+            .map(|s| match s.grainless() {
+                Some(t) => {
+                    swapped = true;
+                    t.clone()
+                }
+                None => s.clone(),
+            })
+            .collect();
+        swapped.then(|| make::shared(make::Pending::new(shaders, p.host.graphics.clone())))
+    });
+    make::ready(twin.as_ref()?)
 }
 
 /// Host pipelines queued and not made yet.
@@ -760,6 +823,7 @@ fn hand_out(
         packet: [0; 8],
         host,
         quad,
+        grainless: OnceLock::new(),
         builder,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),

@@ -519,3 +519,68 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn driver_cache_marker_names_only_the_same_tag() {
+    let tag = "a1:000000000000000a:plain";
+    assert!(!marker_names(None, tag));
+    assert!(marker_names(Some(tag), tag));
+    assert!(marker_names(Some(&format!("  {tag}\r\n")), tag));
+    assert!(!marker_names(Some("a1:000000000000000b:plain\n"), tag));
+    assert!(!marker_names(Some("a1:000000000000000a\n"), tag));
+    assert!(!marker_names(Some(""), tag));
+}
+
+#[test]
+fn driver_cache_marker_needs_a_pass_without_failures_or_one_retry() {
+    let tag = "a1:000000000000000a:plain";
+    let partial = format!("{tag} partial");
+    // Every pipeline created: the marker names the tag, so later starts skip the pass.
+    assert_eq!(marker_after(None, tag, 0), tag);
+    assert!(marker_names(Some(&marker_after(None, tag, 0)), tag));
+    // Failures: marked partial, which no start matches, so the next start makes the pass again.
+    assert_eq!(marker_after(None, tag, 3), partial);
+    assert!(!marker_names(Some(&partial), tag));
+    assert_eq!(marker_after(Some(tag), tag, 1), partial);
+    assert_eq!(marker_after(Some("b2:000000000000000b:plain partial\n"), tag, 1), partial);
+    // Failures again right after a partial pass: one retry only, then the tag.
+    assert_eq!(marker_after(Some(&format!("{partial}\r\n")), tag, 2), tag);
+    assert_eq!(marker_after(Some(&partial), tag, 0), tag);
+}
+
+#[test]
+fn driver_tag_keeps_the_capture_mode_apart() {
+    let plain = tag_of(&A);
+    let pix = tag_of(&WindowsIdentity { pix: true, ..A });
+    assert!(plain.ends_with(":plain"), "{plain}");
+    assert!(pix.ends_with(":pix"), "{pix}");
+    assert_ne!(plain, pix);
+    assert!(!marker_names(Some(&plain), &pix));
+    assert_ne!(tag_of(&WindowsIdentity { driver: 11, ..A }), plain);
+}
+
+#[test]
+fn a_creation_the_host_fails_is_counted() {
+    // Other tests only add to the count, so this one's failure shows as at least one more.
+    let before = FAILED.load(Relaxed);
+    let made = pipeline_in(
+        None,
+        "a creation the host fails",
+        "graphics",
+        |_| -> windows::core::Result<Arc<[u8]>> { Err(E_INVALIDARG.into()) },
+        |pso| Ok(pso.clone()),
+    );
+    assert_eq!(made.unwrap_err().code(), E_INVALIDARG);
+    assert!(FAILED.load(Relaxed) > before);
+}
+
+#[test]
+fn precompile_is_opt_in() {
+    assert_eq!(precompile_mode(None), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some("")), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some("0")), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some("junk")), PrecompileMode::Off);
+    assert_eq!(precompile_mode(Some(" auto ")), PrecompileMode::Auto);
+    assert_eq!(precompile_mode(Some("AUTO")), PrecompileMode::Auto);
+    assert_eq!(precompile_mode(Some("1")), PrecompileMode::Every);
+}

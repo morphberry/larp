@@ -174,6 +174,16 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
 
+/// The English text of `key`, whatever the display language (for log lines).
+pub fn english(key: &str) -> &str {
+    CATALOGS[ENGLISH].message(key).unwrap_or(key)
+}
+
+/// [`format`] in English, whatever the display language (for log lines).
+pub fn format_english(key: &str, args: &[&dyn Display]) -> String {
+    format_template(english(key), args)
+}
+
 /// Terminal / overlay column width of a single Unicode scalar value:
 /// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
 pub fn char_width(c: char) -> usize {

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*"]
+# The launcher (apps/larp-launcher) is its own workspace, so its GUI
+# dependencies never touch larp's Cargo.lock.
+exclude = ["apps/larp-launcher"]
 
 [workspace.package]
 version = "0.1.0"

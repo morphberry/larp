@@ -7,13 +7,15 @@
 //! copied into the swap chain's buffer.
 //!
 //! A panel is opaque. It is drawn into pixels on the processor once per
-//! change of its content, into an upload buffer of its own, and each
+//! change of its content (the menu's on a thread of its own, [`ahead`], so
+//! that no present waits for it), into an upload buffer of its own, and each
 //! present while it shows copies that buffer into the back buffer
 //! (`CopyTextureRegion`), on either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+mod ahead;
 mod font;
 pub mod perf;
 mod painted;
@@ -180,6 +182,10 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 /// place hiding does not clear [`SHOWN`] while the other is being shown.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
+/// The middle place was hidden since its picture was last looked at: the
+/// picture drawn before is not shown again (the menu opened anew waits for
+/// its own).
+static MIDDLE_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 fn put(place: Place, panel: Panel) {
     put_content(place, Content::Panel(panel));
@@ -195,6 +201,10 @@ fn put_content(place: Place, panel: Content) {
 }
 
 fn take_away(place: Place) {
+    if place == Place::Middle {
+        MIDDLE_HIDDEN.store(true, Ordering::Release);
+        ahead::hidden();
+    }
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
@@ -622,20 +632,52 @@ fn picture(
         }
         (*number, panel.clone())
     };
+    // The menu: drawn on its own thread; until it is, the picture before stays.
+    if place == Place::Middle
+        && let Some(ahead) = ahead::middle()
+    {
+        let in_4096ths = |f: f32| (f * 4096.0).round() as u32;
+        let key = ahead::Key { number, output, squeeze: (in_4096ths(squeeze_by.0), in_4096ths(squeeze_by.1)) };
+        return match ahead.take(key) {
+            Some(picture) => picture.map(|p| (number, p, 0)),
+            None => {
+                ahead.ask(key, &panel);
+                None
+            }
+        };
+    }
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
             Some((number, picture, inset))
         }
-        Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+        Content::Painted(paint) => Some((number, painted(&paint, output, squeeze_by)?, 0)),
+    }
+}
+
+/// A painter's picture for `output`, squeezed by `squeeze_by`; none if it gave none that fits.
+fn painted(paint: &Painter, output: (u32, u32), squeeze_by: (f32, f32)) -> Option<Picture> {
+    let (width, height, pixels) = paint(output.0, output.1)?;
+    if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+        return None;
+    }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+    Some(squeeze(picture, squeeze_by.0, squeeze_by.1))
+}
+
+/// The middle place's picture of `content` for `key` (on the [`ahead`] thread): what
+/// the present drew there before it.
+fn draw_middle(content: &Content, key: ahead::Key) -> Option<Picture> {
+    let (width, height) = key.output;
+    let squeeze_by = (key.squeeze.0 as f32 / 4096.0, key.squeeze.1 as f32 / 4096.0);
+    match content {
+        Content::Panel(panel) => {
+            let s = scale(panel, width, height);
+            (s > 0).then_some(())?;
+            Some(squeeze(raster(panel, Look::menu(s)), squeeze_by.0, squeeze_by.1))
         }
+        Content::Painted(paint) => painted(paint, key.output, squeeze_by),
     }
 }
 
@@ -912,7 +954,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, MIDDLE_HIDDEN, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -994,7 +1036,8 @@ mod copy {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
+        let hidden = place == Place::Middle && MIDDLE_HIDDEN.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if hidden || drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });

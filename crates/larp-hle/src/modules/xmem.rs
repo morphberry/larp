@@ -312,6 +312,7 @@ pub fn reserve_low4g_cushion() {
         };
         if !at.is_null() {
             *slot = Some(at as usize);
+            larp_gpu::memtags::record(larp_gpu::memtags::Tag::Low4gCushion, at as usize, mb * MIB);
             tracing::info!(
                 at = format_args!("{at:p}"),
                 size_mb = mb,
@@ -350,6 +351,24 @@ fn address_range(flags: u64) -> (usize, usize) {
         _ => return (0, u32::MAX as usize),
     };
     (1 << 32, (1 << bits) - 1)
+}
+
+/// Whether a reservation `XMemVirtualAlloc` makes is committed at its first
+/// touch instead of in the call (`LARP_MEM_XMEM_TOUCH`,
+/// `larp_gpu::wcdemand`): decided once, for the reservation. Only the
+/// title's big heaps: a reservation at an address of the host's choice
+/// (`constrained`) that the title asked to commit, read-write, of
+/// [`larp_gpu::memtags::THRESHOLD`] or more, and none of the write-combined
+/// heap (committed by its own rule), a placeholder or 32-bit memory. Its
+/// pages read zero at their first touch, as committed pages do.
+fn touch_eligible(enabled: bool, constrained: bool, asked_kind: u32, flags: u64, host_protect: u32, size: usize) -> bool {
+    enabled
+        && constrained
+        && asked_kind & MEM_COMMIT != 0
+        && asked_kind & PAGES_64K != PAGES_64K
+        && flags & ADDRESS_32BIT == 0
+        && host_protect == PAGE_READWRITE
+        && size >= larp_gpu::memtags::THRESHOLD
 }
 
 pub extern "system" fn XMemVirtualAlloc(
@@ -393,6 +412,14 @@ pub extern "system" fn XMemVirtualAlloc(
     // (`larp_gpu::wcdemand`), where its allocator's entries are hooked.
     let on_demand = base.is_null() && larp_gpu::wcdemand::on_demand(asked_kind, flags, asked_protect);
     if on_demand {
+        kind &= !MEM_COMMIT;
+    }
+    // One of the title's big heaps, committed at its first touch
+    // (`LARP_MEM_XMEM_TOUCH`).
+    let on_touch = !on_demand
+        && !placeholder
+        && touch_eligible(larp_gpu::wcdemand::xmem_touch(), base.is_null(), asked_kind, flags, protect, size);
+    if on_touch {
         kind &= !MEM_COMMIT;
     }
     if placeholder {
@@ -470,6 +497,22 @@ pub extern "system" fn XMemVirtualAlloc(
         );
     }
     if !at.is_null() {
+        // Named once, here (`larp_gpu::memtags`): only a reservation of its
+        // own of 64 MiB or more, no part of one the title split.
+        if base.is_null() && size >= larp_gpu::memtags::THRESHOLD {
+            use larp_gpu::memtags::Tag;
+            let tag = if on_demand {
+                Tag::XmemWcHeap
+            } else if placeholder {
+                Tag::XmemPlaceholder
+            } else if flags & ADDRESS_32BIT != 0 {
+                Tag::Xmem32Bit
+            } else {
+                Tag::XmemReserve
+            };
+            larp_gpu::memtags::record(tag, at as usize, size);
+            memtag_gauges();
+        }
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
         if tracking() && records(kind) {
             record_reservation(at as usize, size);
@@ -478,12 +521,32 @@ pub extern "system" fn XMemVirtualAlloc(
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
     }
+    if on_touch && !at.is_null() {
+        larp_gpu::wcdemand::touch_reserved(at as usize, size);
+        tracing::debug!(
+            at = format_args!("{at:p}"),
+            size_mb = size / MIB,
+            "XMemVirtualAlloc: reserved, committed at its first touch (LARP_MEM_XMEM_TOUCH)"
+        );
+    }
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
         physical().reservations.insert(at as usize, size);
     }
     at
+}
+
+/// The title's heap blocks and physical pages, read by `larp_gpu::memtags`
+/// on its own thread (once registered; nothing is kept beside the counts).
+fn memtag_gauges() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        larp_gpu::memtags::register_gauge("xmem-heap-blocks-live (mimalloc)", || HEAP_BYTES.load(Ordering::Relaxed) as u64);
+        larp_gpu::memtags::register_gauge("xmem-physical-pages-held (sections)", || {
+            PHYSICAL_BYTES.load(Ordering::Relaxed) as u64
+        });
+    });
 }
 
 /// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
@@ -559,6 +622,13 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        // A reserved page of a heap committed at its first touch
+        // (`LARP_MEM_XMEM_TOUCH`) is committed read-write to the title, as
+        // its call asked: its first access commits it.
+        if info.host.State == MEM_RESERVE && larp_gpu::wcdemand::committed_on_touch(address as usize, 1) {
+            info.host.State = MEM_COMMIT;
+            info.host.Protect = PAGE_READWRITE;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -2021,6 +2091,60 @@ mod tests {
         assert!(reservations().contains_key(&(block as usize)), "a 32-bit block is a reservation");
         XMemFreeDefault(block, ALLOC_32BIT);
         assert!(!reservations().contains_key(&(block as usize)), "forgotten at its free");
+    }
+
+    /// `LARP_MEM_XMEM_TOUCH`: off, no reservation is committed at its first
+    /// touch; on, only a big read-write one of the host's placing that the
+    /// title asked to commit, and none of 64 KiB pages or 32-bit memory.
+    #[test]
+    fn only_big_committed_title_heaps_are_committed_at_first_touch() {
+        const BIG: usize = 64 * MIB;
+        let kind = MEM_RESERVE | MEM_COMMIT;
+        assert!(touch_eligible(true, true, kind, 0x183, PAGE_READWRITE, BIG));
+        assert!(!touch_eligible(false, true, kind, 0x183, PAGE_READWRITE, BIG), "off: as before");
+        assert!(!touch_eligible(true, false, kind, 0x183, PAGE_READWRITE, BIG), "at the title's address");
+        assert!(!touch_eligible(true, true, MEM_RESERVE, 0x183, PAGE_READWRITE, BIG), "not asked to commit");
+        assert!(!touch_eligible(true, true, kind | PAGES_64K, 0x183, PAGE_READWRITE, BIG), "64 KiB pages");
+        assert!(!touch_eligible(true, true, kind, 0x183 | ADDRESS_32BIT, PAGE_READWRITE, BIG), "32-bit");
+        assert!(!touch_eligible(true, true, kind, 0x183, PAGE_NOACCESS, BIG), "not read-write");
+        assert!(!touch_eligible(true, true, kind, 0x183, PAGE_READWRITE, BIG - 4096), "small");
+        // With the switch unset (the default: on), a big committed heap is
+        // only reserved in the call, its pages committed at their first
+        // touch; the title is told it is committed. (`=0`, the
+        // `touch_eligible(false, ..)` case above: committed in the call.)
+        if std::env::var_os("LARP_MEM_XMEM_TOUCH").is_some() {
+            return;
+        }
+        assert!(larp_gpu::wcdemand::xmem_touch());
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), BIG, kind, 0, PAGE_READWRITE) as usize;
+        assert_ne!(at, 0);
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries our own address space into `info`.
+        let queried = unsafe {
+            windows_sys::Win32::System::Memory::VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>())
+        };
+        assert_ne!(queried, 0);
+        assert_eq!((info.State, info.RegionSize), (MEM_RESERVE, BIG), "reserved whole, nothing committed at the call");
+        assert!(larp_gpu::wcdemand::committed_on_touch(at, BIG), "committed at its first touch");
+        assert_ne!(title_virtual_free(at as *mut c_void, 0, MEM_RELEASE), 0);
+    }
+
+    /// The title asks of a heap committed at its first touch: its reserved
+    /// pages are committed read-write graphics memory to it.
+    #[test]
+    fn the_title_is_told_a_first_touch_heap_is_committed() {
+        // A fresh reservation of our own, never released (its range stays
+        // one of first-touch commits for the process).
+        // SAFETY: plain call.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * MIB, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        larp_gpu::wcdemand::touch_reserved(base, 4 * MIB);
+        // SAFETY: plain data.
+        let mut out: BasicInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: plain call.
+        let process = unsafe { GetCurrentProcess() };
+        assert_eq!(XMemVirtualQuery(process, (base + MIB) as *const c_void, &mut out), 1);
+        assert_eq!((out.host.State, out.host.Protect, out.flags), (MEM_COMMIT, PAGE_READWRITE, GRAPHICS));
     }
 
     /// `LARP_TITLE_MEMORY` and what the title is told.

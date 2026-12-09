@@ -1560,6 +1560,11 @@ fn install_gap() {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // Memory committed at its first touch (`crate::wcdemand`): no
+        // view's, committed now.
+        if crate::wcdemand::take_fault(r.ExceptionInformation[0], r.ExceptionInformation[1]) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // (The thread that makes a change touches none of its bytes.)
         if CHANGING.get() != 0 {
             return EXCEPTION_CONTINUE_SEARCH;
@@ -1822,6 +1827,11 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
+        // Memory committed at its first touch (`crate::wcdemand`): never
+        // guarded, committed now, without the guards' lock.
+        if crate::wcdemand::take_fault(WRITE, at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since

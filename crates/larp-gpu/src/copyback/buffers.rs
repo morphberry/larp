@@ -206,6 +206,9 @@ struct ItemBlock {
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     /// The footprint's rows (of blocks, for a block format).
     rows: u32,
+    /// The frame and the submissions started when the title's copy was
+    /// recorded (the confirm line at the free).
+    copied: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -586,7 +589,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
-    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
+    kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows, copied: None });
     Ok(data)
 }
 
@@ -600,7 +603,31 @@ pub fn item_copy(list: usize, block: usize) -> bool {
     let Some((buffer, resource, subresource, footprint, rows)) = found else {
         return false;
     };
-    if crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+    if let Some(seen) = crate::list::copy_into_block(list as crate::object::This, resource as crate::object::This, subresource, &buffer, footprint) {
+        // Once per item copy (a photo), no per-frame work: what the copy
+        // was recorded with. The layout allows a copy read or it does not
+        // (`crate::barriers::holds`); the branch says what was recorded.
+        let frame = crate::frame::current();
+        let started = crate::host::started();
+        let f = &footprint.Footprint;
+        if crate::diag::screens() {
+        tracing::info!(
+            target: "larp_gpu::copyback",
+            frame,
+            resource = format_args!("{resource:#x}"),
+            width = f.Width,
+            height = f.Height,
+            format = f.Format.0,
+            subresource,
+            layout_before = seen.layout.map_or_else(|| "n/a".to_owned(), |l| l.to_string()),
+            copyable = seen.layout.map(|l| crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE)),
+            branch = seen.branch,
+            "readback item copy recorded"
+        );
+        }
+        if let Some(b) = kept_mut().items.get_mut(&block) {
+            b.copied = Some((frame, started));
+        }
         add(ITEM_COPIES, 1);
         add(COPIES_BY + Case::Item as usize, 1);
         add(COPY_BYTES_BY + Case::Item as usize, u64::from(footprint.Footprint.RowPitch) * u64::from(rows));
@@ -618,6 +645,18 @@ pub fn item_free(block: usize) -> bool {
         return false;
     };
     add(ITEMS_FREED, 1);
+    if let Some((frame, started)) = b.copied.filter(|_| crate::diag::screens()) {
+        // The copy is in the first submission started after it was
+        // recorded: done if one that started after the copy has finished.
+        tracing::info!(
+            target: "larp_gpu::copyback",
+            frames_from_copy_to_free = crate::frame::current().saturating_sub(frame),
+            copy_done = crate::host::finished() > started,
+            started_at_copy = started,
+            finished_now = crate::host::finished(),
+            "readback item freed"
+        );
+    }
     release(b.block);
     true
 }

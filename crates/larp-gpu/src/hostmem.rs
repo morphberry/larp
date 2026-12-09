@@ -118,6 +118,25 @@ pub(crate) const POOLS: [Pool; 13] = [
 const N: usize = POOLS.len();
 
 impl Pool {
+    /// Its name in the memory tags (`crate::d3dtags`): fixed, not translated.
+    pub(crate) fn purpose(self) -> &'static str {
+        match self {
+            Pool::Streamed => "streamed-textures",
+            Pool::Textures => "texture-objects",
+            Pool::Copies => "title-memory-copies",
+            Pool::FedHeap => "fed-graphics-heap",
+            Pool::Geometry => "geometry-pieces",
+            Pool::RayTracing => "ray-tracing",
+            Pool::Bind => "bind-scratch",
+            Pool::FrameGen => "frame-generation",
+            Pool::Sharpen => "sharpening",
+            Pool::Upload => "upload-staging",
+            Pool::ReadBack => "read-back",
+            Pool::Diagnostics => "diagnostics",
+            Pool::AliasPool => "alias-pool",
+        }
+    }
+
     /// Its name in the log line and on the panel (20 characters at most).
     pub(crate) fn name(self) -> &'static str {
         let (key, fallback) = match self {
@@ -189,6 +208,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     tag(resource, pool, place_of(heap), bytes);
+    crate::d3dtags::resource(pool.purpose(), crate::d3dtags::Kind::Committed, resource, bytes);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -197,6 +217,7 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    crate::d3dtags::heap(pool.purpose(), heap);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
