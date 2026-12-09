@@ -545,7 +545,7 @@ mod tests {
         assert!(committed_on_touch(base + 3 * MIB, 4096), "the title's memory before its first touch");
         assert!(!committed_on_touch(base + len, 1), "past it, not");
 
-        let at = base + 3 * MIB + 0x1234;
+        let at = base + 3 * MIB + 0x1238;
         // SAFETY: memory of the reservation: the first read faults and the
         // handler commits it.
         let read = unsafe { std::ptr::read_volatile(at as *const u64) };
